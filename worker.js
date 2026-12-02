@@ -32,10 +32,10 @@ export default {
     // 3. Manifest Endpoint
     if (route === "manifest.json") {
       const manifest = {
-        id: "community.subsextended." + simpleHash(cfg.name + cfg.lang),
-        version: "1.0.0",
+        id: "community.subsextended." + simpleHash(cfg.name + cfg.lang + cfg.limit),
+        version: "1.1.0",
         name: cfg.name || "Subs Extended",
-        description: `Extended subtitles (${cfg.lang.toUpperCase()}) with Info Cards, Recaps, Show Status & Ad Cleaning.`,
+        description: `Extended subtitles (${cfg.lang.toUpperCase()}) with Song/Singer ID, Info Cards, Recaps, Show Status & Ad Cleaning.`,
         resources: ["subtitles"],
         types: ["movie", "series"],
         idPrefixes: ["tt"],
@@ -84,9 +84,10 @@ function decodeConfig(str) {
   const defaults = {
     name: "Subs Extended",
     wyzieKey: "",
+    subdlKey: "",
     lang: "en",
-    sdh: "prioritize", // prioritize | only | exclude
-    limit: 10,
+    sdh: "prioritize",
+    limit: 15,
     incInfo: true,
     incCast: true,
     incStatus: true,
@@ -110,66 +111,123 @@ function simpleHash(str) {
   return Math.abs(h).toString(36);
 }
 
-// ---------------- SUBTITLE FETCHING ----------------
+function matchesLang(rawLang, target) {
+  if (!rawLang) return false;
+  const val = String(rawLang).toLowerCase().trim();
+  const aliases = {
+    en: ["en", "eng", "english", "en-us", "en-gb"],
+    te: ["te", "tel", "telugu"],
+    hi: ["hi", "hin", "hindi"],
+    ta: ["ta", "tam", "tamil"],
+    es: ["es", "spa", "spanish", "es-la", "es-es"],
+    fr: ["fr", "fre", "fra", "french"],
+    de: ["de", "ger", "deu", "german"],
+    ko: ["ko", "kor", "korean"],
+    ja: ["ja", "jpn", "japanese"],
+  };
+  const list = aliases[target] || [target];
+  return list.some((code) => val === code || val.startsWith(code + "-") || val.startsWith(code + "_"));
+}
+
+// ---------------- MULTI-SOURCE SUBTITLE FETCHING ----------------
 
 async function fetchSubtitles(type, rawId, cfg, origin, configStr) {
   const [imdbId, season, episode] = rawId.split(":");
-  let results = [];
+  const tasks = [];
 
-  // Primary: Wyzie Subs (1,000 req/day free with key)
+  // 1. Optional Wyzie Subs (1,000 req/day free with key)
   if (cfg.wyzieKey && cfg.wyzieKey.trim()) {
-    try {
-      const q = new URLSearchParams({
-        id: imdbId,
-        language: cfg.lang,
-        key: cfg.wyzieKey.trim(),
-      });
-      if (type === "series" && season && episode) {
-        q.set("season", season);
-        q.set("episode", episode);
-      }
-      const res = await fetch(`https://sub.wyzie.io/search?${q.toString()}`);
-      if (res.ok) {
-        const data = await res.json();
-        if (Array.isArray(data)) {
-          results.push(
-            ...data.map((s, i) => ({
-              id: `wyz-${i}-${s.id || i}`,
-              url: s.url,
-              lang: s.language || cfg.lang,
-              isSDH: Boolean(s.isHearingImpaired),
-              source: "Wyzie",
-            }))
-          );
+    tasks.push(
+      (async () => {
+        const q = new URLSearchParams({
+          id: imdbId,
+          language: cfg.lang,
+          key: cfg.wyzieKey.trim(),
+        });
+        if (type === "series" && season && episode) {
+          q.set("season", season);
+          q.set("episode", episode);
         }
-      }
-    } catch {}
+        const res = await fetch(`https://sub.wyzie.io/search?${q.toString()}`);
+        if (!res.ok) return [];
+        const data = await res.json();
+        if (!Array.isArray(data)) return [];
+        return data.map((s, i) => ({
+          id: `wyz-${i}`,
+          url: s.url,
+          lang: s.language || cfg.lang,
+          isSDH: Boolean(s.isHearingImpaired),
+          source: "Wyzie",
+        }));
+      })()
+    );
   }
 
-  // Fallback / Supplement: OpenSubtitles v3 (No key required)
-  if (results.length < cfg.limit) {
-    try {
-      const osRes = await fetch(
-        `https://opensubtitles-v3.strem.io/subtitles/${type}/${encodeURIComponent(rawId)}.json`
-      );
-      if (osRes.ok) {
-        const osData = await osRes.json();
-        const langMap = { en: "eng", hi: "hin", te: "tel", ta: "tam", es: "spa", fr: "fre", de: "ger" };
-        const target3 = langMap[cfg.lang] || cfg.lang;
-        const filtered = (osData.subtitles || []).filter(
-          (s) => s.lang === target3 || s.lang === cfg.lang
-        );
-        results.push(
-          ...filtered.map((s, i) => ({
-            id: `os3-${i}-${s.id || i}`,
+  // 2. Optional SubDL (2,000 searches/day free with key)
+  if (cfg.subdlKey && cfg.subdlKey.trim()) {
+    tasks.push(
+      (async () => {
+        const q = new URLSearchParams({
+          api_key: cfg.subdlKey.trim(),
+          imdb_id: imdbId,
+          languages: cfg.lang.toUpperCase(),
+          subs_per_page: "20",
+        });
+        if (type === "series" && season && episode) {
+          q.set("season_number", season);
+          q.set("episode_number", episode);
+        }
+        const res = await fetch(`https://api.subdl.com/api/v1/subtitles?${q.toString()}`);
+        if (!res.ok) return [];
+        const data = await res.json();
+        return (data.subtitles || []).map((s, i) => ({
+          id: `subdl-${i}`,
+          url: s.url.startsWith("http") ? s.url : `https://dl.subdl.com${s.url}`,
+          lang: cfg.lang,
+          isSDH: Boolean(s.hi) || /sdh|hi/i.test(s.release_name || ""),
+          source: "SubDL",
+        }));
+      })()
+    );
+  }
+
+  // 3. Keyless OpenSubtitles Stremio Mirrors (3 mirrors queried in parallel)
+  const osMirrors = [
+    { name: "OSv3", base: "https://opensubtitles-v3.strem.io" },
+    { name: "OSHomes", base: "https://opensubtitles.stremio.homes" },
+    { name: "OSv1", base: "https://opensubtitles.strem.io/stremio/v1" },
+  ];
+
+  for (const mirror of osMirrors) {
+    tasks.push(
+      (async () => {
+        const res = await fetch(`${mirror.base}/subtitles/${type}/${encodeURIComponent(rawId)}.json`);
+        if (!res.ok) return [];
+        const data = await res.json();
+        return (data.subtitles || [])
+          .filter((s) => s.url && matchesLang(s.lang, cfg.lang))
+          .map((s, i) => ({
+            id: `${mirror.name}-${i}`,
             url: s.url,
-            lang: s.lang,
-            isSDH: /sdh|hi|hearing/i.test(s.id || s.url || ""),
-            source: "OSv3",
-          }))
-        );
-      }
-    } catch {}
+            lang: s.lang || cfg.lang,
+            isSDH: /sdh|hi|hearing|cc/i.test(`${s.id || ""} ${s.url || ""}`),
+            source: mirror.name,
+          }));
+      })()
+    );
+  }
+
+  const settled = await Promise.allSettled(tasks);
+  let results = [];
+  const seenUrls = new Set();
+
+  for (const item of settled) {
+    if (item.status !== "fulfilled" || !Array.isArray(item.value)) continue;
+    for (const sub of item.value) {
+      if (!sub.url || seenUrls.has(sub.url)) continue;
+      seenUrls.add(sub.url);
+      results.push(sub);
+    }
   }
 
   // SDH Filtering & Sorting
@@ -182,73 +240,204 @@ async function fetchSubtitles(type, rawId, cfg, origin, configStr) {
   }
 
   // Apply Max Limit (5, 10, 15, or 20)
-  const capped = results.slice(0, Number(cfg.limit) || 10);
+  const capped = results.slice(0, Number(cfg.limit) || 15);
 
   return capped.map((sub, idx) => {
     const proxyUrl = `${origin}/${configStr}/sub?u=${encodeURIComponent(sub.url)}&t=${type}&id=${encodeURIComponent(rawId)}`;
     return {
-      id: `${sub.source}-${idx}${sub.isSDH ? "-SDH" : ""}`,
+      id: `${sub.source}-${idx + 1}${sub.isSDH ? "-SDH" : ""}`,
       url: proxyUrl,
       lang: sub.lang,
     };
   });
 }
 
+// ---------------- SUBTITLE FETCH + DECOMPRESS ----------------
+
+async function fetchSubtitleText(subUrl) {
+  try {
+    const res = await fetch(subUrl, {
+      headers: { "User-Agent": "Mozilla/5.0 Stremio-SubsExtended/1.1" },
+    });
+    if (!res.ok) return "";
+    if (subUrl.endsWith(".gz") && res.body) {
+      const ds = new DecompressionStream("gzip");
+      return await new Response(res.body.pipeThrough(ds)).text();
+    }
+    return await res.text();
+  } catch {
+    return "";
+  }
+}
+
+// ---------------- SONG & SINGER IDENTIFICATION ----------------
+
+function extractLyricQuery(text) {
+  return text
+    .replace(/<[^>]+>/g, " ")
+    .replace(/\{\\[^}]+\}/g, " ")
+    .replace(/[♪♫#*"()\[\]]/g, " ")
+    .replace(/\b(music|song|singing|playing|instrumental|vocalizing)\b/gi, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+async function identifySongFromLyric(lyricSnippet) {
+  const words = lyricSnippet.split(" ").filter((w) => w.length > 1);
+  if (words.length < 3) return null;
+  const query = words.slice(0, 9).join(" ");
+
+  // 1. Try LRCLIB (Free, keyless lyric search -> returns trackName & artistName)
+  try {
+    const lrcRes = await fetch(
+      `https://lrclib.net/api/search?q=${encodeURIComponent(query)}`,
+      { headers: { "User-Agent": "SubsExtendedWorker/1.1" } }
+    );
+    if (lrcRes.ok) {
+      const tracks = await lrcRes.json();
+      if (Array.isArray(tracks) && tracks.length > 0) {
+        const best =
+          tracks.find(
+            (t) =>
+              t.plainLyrics &&
+              t.plainLyrics.toLowerCase().includes(words.slice(0, 4).join(" ").toLowerCase())
+          ) || tracks[0];
+        if (best && best.trackName && best.artistName) {
+          return { title: best.trackName, artist: best.artistName };
+        }
+      }
+    }
+  } catch {}
+
+  // 2. Fallback: iTunes Search API (Free, keyless)
+  try {
+    const itRes = await fetch(
+      `https://itunes.apple.com/search?term=${encodeURIComponent(query)}&media=music&entity=song&limit=1`
+    );
+    if (itRes.ok) {
+      const data = await itRes.json();
+      const top = data.results && data.results[0];
+      if (top && top.trackName && top.artistName) {
+        return { title: top.trackName, artist: top.artistName };
+      }
+    }
+  } catch {}
+
+  return null;
+}
+
 // ---------------- SUBTITLE PROCESSING & INJECTION ----------------
 
 async function processSubtitle(subUrl, type, rawId, cfg) {
   const [subRes, metaCards] = await Promise.all([
-    fetch(subUrl).then((r) => r.text()).catch(() => ""),
+    fetchSubtitleText(subUrl),
     buildInfoCards(type, rawId, cfg),
   ]);
 
   if (!subRes) return "1\n00:00:01,000 --> 00:00:05,000\nSubtitle failed to load.\n";
 
-  // Convert basic VTT to SRT if needed
   let text = subRes.replace(/\r\n/g, "\n").replace(/^WEBVTT[^\n]*\n+/, "");
   const blocks = text.split(/\n{2,}/).filter((b) => b.includes("-->"));
 
   const adRegex = /(opensubtitles|subscene|yify|addic7ed|subdl|synced\s*(and|&)?\s*corrected|www\.|https?:\/\/|advertise your product|support us and become vip)/i;
 
-  const cleanedCues = [];
+  const parsedCues = [];
   for (const block of blocks) {
     const lines = block.split("\n");
     const timeIdx = lines.findIndex((l) => l.includes("-->"));
     if (timeIdx === -1) continue;
 
     const timing = lines[timeIdx].replace(/(\d{2}:\d{2}:\d{2})\.(\d{3})/g, "$1,$2");
-    let body = lines.slice(timeIdx + 1).join("\n").trim();
+    const [startStr, endStr] = timing.split("-->").map((s) => s.trim().split(" ")[0]);
+    const startSec = srtToSec(startStr);
+    const endSec = srtToSec(endStr);
 
+    let body = lines.slice(timeIdx + 1).join("\n").trim();
     if (cfg.excAds && adRegex.test(body)) continue;
-    if (cfg.excLyrics && /[♪♫]/.test(body)) continue;
+
+    const hasMusicSymbol = /[♪♫]/.test(body);
+    if (cfg.excLyrics && hasMusicSymbol) continue;
 
     if (cfg.excWeird) {
       body = body.replace(/\{\\[^}]+\}/g, "").replace(/<\/?font[^>]*>/gi, "").trim();
     }
 
-    if (cfg.incSongs && !cfg.excLyrics && /[♪♫]|\[music|\[song|playing\]/i.test(body)) {
-      if (!body.startsWith("🎵")) body = "🎵 " + body;
-    }
-
     if (!body) continue;
-    cleanedCues.push({ timing, body });
+    parsedCues.push({ timing, startSec, endSec, body, hasMusicSymbol });
   }
 
-  // Prepend Info / Status / Cast / Recap cards at the start (non-intrusive 4s intervals)
+  // Group consecutive song cues and resolve Song Name + Singer
+  const songLabels = new Map(); // cueIndex -> "🎵 Song: ... — ..."
+  if (cfg.incSongs && !cfg.excLyrics) {
+    const segments = [];
+    let current = null;
+
+    for (let i = 0; i < parsedCues.length; i++) {
+      const cue = parsedCues[i];
+      if (!cue.hasMusicSymbol) continue;
+      const cleanLyric = extractLyricQuery(cue.body);
+      if (cleanLyric.split(" ").length < 3) continue;
+
+      if (!current || cue.startSec - current.lastSec > 18) {
+        current = { firstIdx: i, firstSec: cue.startSec, lastSec: cue.endSec, lyrics: [cleanLyric] };
+        segments.push(current);
+      } else {
+        current.lastSec = cue.endSec;
+        if (current.lyrics.length < 3) current.lyrics.push(cleanLyric);
+      }
+    }
+
+    // Lookup up to 5 distinct songs per subtitle file in parallel
+    const toLookup = segments.slice(0, 5);
+    const matches = await Promise.all(
+      toLookup.map((seg) => identifySongFromLyric(seg.lyrics.join(" ")))
+    );
+
+    toLookup.forEach((seg, idx) => {
+      const match = matches[idx];
+      if (match) {
+        songLabels.set(seg.firstIdx, `🎵 Song: "${match.title}" — ${match.artist}`);
+      }
+    });
+  }
+
+  // Build final cue list
   const finalCues = [];
   let cursorSec = 1;
   for (const card of metaCards) {
-    const start = secToSrt(cursorSec);
-    const end = secToSrt(cursorSec + 4.5);
-    finalCues.push({ timing: `${start} --> ${end}`, body: card });
+    finalCues.push({
+      timing: `${secToSrt(cursorSec)} --> ${secToSrt(cursorSec + 4.5)}`,
+      body: card,
+    });
     cursorSec += 5;
   }
 
-  finalCues.push(...cleanedCues);
+  for (let i = 0; i < parsedCues.length; i++) {
+    const cue = parsedCues[i];
+    if (songLabels.has(i)) {
+      const bannerStart = Math.max(0.5, cue.startSec - 0.2);
+      const bannerEnd = Math.min(cue.endSec + 1.5, bannerStart + 4.5);
+      finalCues.push({
+        timing: `${secToSrt(bannerStart)} --> ${secToSrt(bannerEnd)}`,
+        body: songLabels.get(i),
+      });
+    }
+    let textBody = cue.body;
+    if (cfg.incSongs && cue.hasMusicSymbol && !textBody.startsWith("🎵")) {
+      textBody = "🎵 " + textBody;
+    }
+    finalCues.push({ timing: cue.timing, body: textBody });
+  }
 
-  return finalCues
-    .map((c, i) => `${i + 1}\n${c.timing}\n${c.body}`)
-    .join("\n\n");
+  return finalCues.map((c, i) => `${i + 1}\n${c.timing}\n${c.body}`).join("\n\n");
+}
+
+function srtToSec(str) {
+  if (!str) return 0;
+  const [hms, ms = "0"] = str.split(",");
+  const parts = hms.split(":").map(Number);
+  if (parts.length !== 3) return 0;
+  return parts[0] * 3600 + parts[1] * 60 + parts[2] + Number(ms) / 1000;
 }
 
 function secToSrt(sec) {
@@ -261,13 +450,13 @@ function secToSrt(sec) {
 
 async function buildInfoCards(type, rawId, cfg) {
   const cards = [];
-  if (!cfg.incInfo && !cfg.incCast && !cfg.incStatus && !cfg.incRecap) return cards;
+  if (!cfg.incInfo && !cfg.incCast && !cfg.incStatus && !cfg.incRecap && !cfg.incSongs) return cards;
 
   const [imdbId, seasonStr, epStr] = rawId.split(":");
   const season = Number(seasonStr);
   const episode = Number(epStr);
 
-  // Fetch Cinemeta (Movies & Series)
+  // Cinemeta (Title, Year, Rating, Runtime, Cast)
   try {
     const cmRes = await fetch(`https://v3-cinemeta.strem.io/meta/${type}/${imdbId}.json`);
     if (cmRes.ok) {
@@ -286,12 +475,34 @@ async function buildInfoCards(type, rawId, cfg) {
     }
   } catch {}
 
-  // Fetch TVMaze for Series Status (Cancelled/Ended) & Previous Episode Recap
+  // Wikidata Composer / Theme Song Card (helpful when SRT has no ♪ lyrics)
+  if (cfg.incSongs) {
+    try {
+      const sparql = `SELECT ?composerLabel ?themeLabel WHERE {
+        ?item wdt:P345 "${imdbId}".
+        OPTIONAL { ?item wdt:P86 ?composer. }
+        OPTIONAL { ?item wdt:P942 ?theme. }
+        SERVICE wikibase:label { bd:serviceParam wikibase:language "en". }
+      } LIMIT 1`;
+      const wdRes = await fetch(
+        `https://query.wikidata.org/sparql?format=json&query=${encodeURIComponent(sparql)}`,
+        { headers: { Accept: "application/sparql-results+json", "User-Agent": "SubsExtendedWorker/1.1" } }
+      );
+      if (wdRes.ok) {
+        const wd = await wdRes.json();
+        const row = wd.results?.bindings?.[0];
+        const parts = [];
+        if (row?.themeLabel?.value) parts.push(`Theme: ${row.themeLabel.value}`);
+        if (row?.composerLabel?.value) parts.push(`Music: ${row.composerLabel.value}`);
+        if (parts.length) cards.push(`🎼 ${parts.join(" • ")}`);
+      }
+    } catch {}
+  }
+
+  // TVMaze for Series Status & Previous Episode Recap
   if (type === "series" && (cfg.incStatus || cfg.incRecap)) {
     try {
-      const tvRes = await fetch(
-        `https://api.tvmaze.com/lookup/shows?imdb=${imdbId}`
-      );
+      const tvRes = await fetch(`https://api.tvmaze.com/lookup/shows?imdb=${imdbId}`);
       if (tvRes.ok) {
         const show = await tvRes.json();
         if (cfg.incStatus && show.status) {
@@ -362,16 +573,22 @@ function getConfigHtml(origin) {
 <body>
 <div class="wrap">
   <h1>Subtitles: <span>Extended</span></h1>
-  <div class="sub">Free Cloudflare Worker • Wyzie (1,000/day) + OpenSubtitles v3</div>
+  <div class="sub">3 Keyless OpenSubtitles Mirrors + Optional Wyzie & SubDL</div>
 
   <label class="field">Custom Addon Name
     <input type="text" id="name" value="Subs Extended" placeholder="e.g. My Extended Subs" />
   </label>
 
-  <label class="field">Wyzie Subs API Key (Optional — 1,000 free/day)
-    <input type="password" id="wyzieKey" placeholder="Paste key or leave blank for OpenSubtitles v3" />
-    <div class="hint">Get a free key at <a href="https://sub.wyzie.io/redeem" target="_blank">sub.wyzie.io/redeem</a></div>
-  </label>
+  <div class="row">
+    <label class="field">Wyzie Key (Optional)
+      <input type="password" id="wyzieKey" placeholder="1,000 req/day free" />
+      <div class="hint"><a href="https://sub.wyzie.io/redeem" target="_blank">Get free Wyzie key</a></div>
+    </label>
+    <label class="field">SubDL Key (Optional)
+      <input type="password" id="subdlKey" placeholder="2,000/day free" />
+      <div class="hint"><a href="https://subdl.com" target="_blank">Get free SubDL key</a></div>
+    </label>
+  </div>
 
   <div class="row">
     <label class="field">Language
@@ -387,8 +604,8 @@ function getConfigHtml(origin) {
     <label class="field">Max Subtitles
       <select id="limit">
         <option value="5">5 Max</option>
-        <option value="10" selected>10 Max</option>
-        <option value="15">15 Max</option>
+        <option value="10">10 Max</option>
+        <option value="15" selected>15 Max</option>
         <option value="20">20 Max</option>
       </select>
     </label>
@@ -396,16 +613,16 @@ function getConfigHtml(origin) {
 
   <label class="field">SDH (Hearing Impaired) Preference
     <select id="sdh">
-      <option value="prioritize" selected>Prioritize SDH</option>
+      <option value="prioritize" selected>Prioritize SDH (Best for Song ID)</option>
       <option value="only">Only SDH</option>
       <option value="exclude">Exclude SDH</option>
     </select>
   </label>
 
-  <div class="preview" id="previewBox">
+  <div class="preview">
     🎬 Reacher (2022–) ⭐ 8.1/10<br/>
-    🟢 Show Status: Running<br/>
-    ⏪ Previously: Jack Reacher uncovers a deeper conspiracy...
+    🎵 Song: "Police & Thieves" — The Clash<br/>
+    🟢 Show Status: Running
   </div>
 
   <div class="section">Include in Subtitles</div>
@@ -413,7 +630,7 @@ function getConfigHtml(origin) {
   <label class="chk"><input type="checkbox" id="incCast" checked /> Cast (Top Actors)</label>
   <label class="chk"><input type="checkbox" id="incStatus" checked /> Show Status (Cancelled / Ended / Running)</label>
   <label class="chk"><input type="checkbox" id="incRecap" checked /> Previous Episode Recap</label>
-  <label class="chk"><input type="checkbox" id="incSongs" checked /> Highlight Song Playing / Music Cues (🎵)</label>
+  <label class="chk"><input type="checkbox" id="incSongs" checked /> Identify Song Name & Singer (from ♪ lyrics + Composer)</label>
 
   <div class="section exc">Exclude / Clean</div>
   <label class="chk"><input type="checkbox" id="excAds" checked /> Advertising & Watermarks</label>
@@ -430,6 +647,7 @@ function getConfigHtml(origin) {
     var cfg = {
       name: document.getElementById("name").value.trim() || "Subs Extended",
       wyzieKey: document.getElementById("wyzieKey").value.trim(),
+      subdlKey: document.getElementById("subdlKey").value.trim(),
       lang: document.getElementById("lang").value,
       sdh: document.getElementById("sdh").value,
       limit: Number(document.getElementById("limit").value),
