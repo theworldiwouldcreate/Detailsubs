@@ -33,7 +33,7 @@ export default {
     if (route === "manifest.json") {
       const manifest = {
         id: "community.subsextended." + simpleHash(cfg.name + cfg.lang + cfg.limit),
-        version: "1.1.0",
+        version: "1.2.0",
         name: cfg.name || "Subs Extended",
         description: `Extended subtitles (${cfg.lang.toUpperCase()}) with Song/Singer ID, Info Cards, Recaps, Show Status & Ad Cleaning.`,
         resources: ["subtitles"],
@@ -129,7 +129,7 @@ function matchesLang(rawLang, target) {
   return list.some((code) => val === code || val.startsWith(code + "-") || val.startsWith(code + "_"));
 }
 
-// ---------------- MULTI-SOURCE SUBTITLE FETCHING ----------------
+// ---------------- SUBTITLE FETCHING ----------------
 
 async function fetchSubtitles(type, rawId, cfg, origin, configStr) {
   const [imdbId, season, episode] = rawId.split(":");
@@ -191,31 +191,25 @@ async function fetchSubtitles(type, rawId, cfg, origin, configStr) {
     );
   }
 
-  // 3. Keyless OpenSubtitles Stremio Mirrors (3 mirrors queried in parallel)
-  const osMirrors = [
-    { name: "OSv3", base: "https://opensubtitles-v3.strem.io" },
-    { name: "OSHomes", base: "https://opensubtitles.stremio.homes" },
-    { name: "OSv1", base: "https://opensubtitles.strem.io/stremio/v1" },
-  ];
-
-  for (const mirror of osMirrors) {
-    tasks.push(
-      (async () => {
-        const res = await fetch(`${mirror.base}/subtitles/${type}/${encodeURIComponent(rawId)}.json`);
-        if (!res.ok) return [];
-        const data = await res.json();
-        return (data.subtitles || [])
-          .filter((s) => s.url && matchesLang(s.lang, cfg.lang))
-          .map((s, i) => ({
-            id: `${mirror.name}-${i}`,
-            url: s.url,
-            lang: s.lang || cfg.lang,
-            isSDH: /sdh|hi|hearing|cc/i.test(`${s.id || ""} ${s.url || ""}`),
-            source: mirror.name,
-          }));
-      })()
-    );
-  }
+  // 3. Keyless OpenSubtitles v3
+  tasks.push(
+    (async () => {
+      const res = await fetch(
+        `https://opensubtitles-v3.strem.io/subtitles/${type}/${encodeURIComponent(rawId)}.json`
+      );
+      if (!res.ok) return [];
+      const data = await res.json();
+      return (data.subtitles || [])
+        .filter((s) => s.url && matchesLang(s.lang, cfg.lang))
+        .map((s, i) => ({
+          id: `OSv3-${i}`,
+          url: s.url,
+          lang: s.lang || cfg.lang,
+          isSDH: /sdh|hi|hearing|cc/i.test(`${s.id || ""} ${s.url || ""}`),
+          source: "OSv3",
+        }));
+    })()
+  );
 
   const settled = await Promise.allSettled(tasks);
   let results = [];
@@ -230,7 +224,6 @@ async function fetchSubtitles(type, rawId, cfg, origin, configStr) {
     }
   }
 
-  // SDH Filtering & Sorting
   if (cfg.sdh === "only") {
     results = results.filter((r) => r.isSDH);
   } else if (cfg.sdh === "exclude") {
@@ -239,7 +232,6 @@ async function fetchSubtitles(type, rawId, cfg, origin, configStr) {
     results.sort((a, b) => Number(b.isSDH) - Number(a.isSDH));
   }
 
-  // Apply Max Limit (5, 10, 15, or 20)
   const capped = results.slice(0, Number(cfg.limit) || 15);
 
   return capped.map((sub, idx) => {
@@ -257,7 +249,7 @@ async function fetchSubtitles(type, rawId, cfg, origin, configStr) {
 async function fetchSubtitleText(subUrl) {
   try {
     const res = await fetch(subUrl, {
-      headers: { "User-Agent": "Mozilla/5.0 Stremio-SubsExtended/1.1" },
+      headers: { "User-Agent": "Mozilla/5.0 Stremio-SubsExtended/1.2" },
     });
     if (!res.ok) return "";
     if (subUrl.endsWith(".gz") && res.body) {
@@ -272,6 +264,43 @@ async function fetchSubtitleText(subUrl) {
 
 // ---------------- SONG & SINGER IDENTIFICATION ----------------
 
+// Case A: Subtitle already gives song title in quotes, e.g. ["Brighter Days" playing]
+async function lookupArtistByTitle(songTitle) {
+  const cleanTitle = songTitle.trim();
+  if (!cleanTitle) return null;
+
+  // 1. iTunes Search API (Keyless)
+  try {
+    const itRes = await fetch(
+      `https://itunes.apple.com/search?term=${encodeURIComponent(cleanTitle)}&media=music&entity=song&limit=6`
+    );
+    if (itRes.ok) {
+      const data = await itRes.json();
+      const list = data.results || [];
+      const exact =
+        list.find((t) => t.trackName && t.trackName.toLowerCase() === cleanTitle.toLowerCase()) ||
+        list.find((t) => t.trackName && t.trackName.toLowerCase().includes(cleanTitle.toLowerCase())) ||
+        list[0];
+      if (exact && exact.artistName) return exact.artistName;
+    }
+  } catch {}
+
+  // 2. Deezer Search API fallback (Keyless)
+  try {
+    const dzRes = await fetch(
+      `https://api.deezer.com/search?q=track:"${encodeURIComponent(cleanTitle)}"&limit=3`
+    );
+    if (dzRes.ok) {
+      const dz = await dzRes.json();
+      const top = dz.data && dz.data[0];
+      if (top && top.artist && top.artist.name) return top.artist.name;
+    }
+  } catch {}
+
+  return null;
+}
+
+// Case B: Subtitle has sung lyrics with ♪ / ♫
 function extractLyricQuery(text) {
   return text
     .replace(/<[^>]+>/g, " ")
@@ -287,11 +316,10 @@ async function identifySongFromLyric(lyricSnippet) {
   if (words.length < 3) return null;
   const query = words.slice(0, 9).join(" ");
 
-  // 1. Try LRCLIB (Free, keyless lyric search -> returns trackName & artistName)
   try {
     const lrcRes = await fetch(
       `https://lrclib.net/api/search?q=${encodeURIComponent(query)}`,
-      { headers: { "User-Agent": "SubsExtendedWorker/1.1" } }
+      { headers: { "User-Agent": "SubsExtendedWorker/1.2" } }
     );
     if (lrcRes.ok) {
       const tracks = await lrcRes.json();
@@ -309,7 +337,6 @@ async function identifySongFromLyric(lyricSnippet) {
     }
   } catch {}
 
-  // 2. Fallback: iTunes Search API (Free, keyless)
   try {
     const itRes = await fetch(
       `https://itunes.apple.com/search?term=${encodeURIComponent(query)}&media=music&entity=song&limit=1`
@@ -336,12 +363,16 @@ async function processSubtitle(subUrl, type, rawId, cfg) {
 
   if (!subRes) return "1\n00:00:01,000 --> 00:00:05,000\nSubtitle failed to load.\n";
 
-  let text = subRes.replace(/\r\n/g, "\n").replace(/^WEBVTT[^\n]*\n+/, "");
+  let text = subRes.replace(/^\uFEFF/, "").replace(/\r\n/g, "\n").replace(/^WEBVTT[^\n]*\n+/, "");
   const blocks = text.split(/\n{2,}/).filter((b) => b.includes("-->"));
 
   const adRegex = /(opensubtitles|subscene|yify|addic7ed|subdl|synced\s*(and|&)?\s*corrected|www\.|https?:\/\/|advertise your product|support us and become vip)/i;
+  // Matches ["Brighter Days" playing], [“Song Name” continues playing], etc.
+  const bracketSongRegex = /\[([^\]]*?)["“]([^"”]{2,60})["”]([^\]]*?)\]/gi;
 
   const parsedCues = [];
+  const uniqueBracketTitles = new Set();
+
   for (const block of blocks) {
     const lines = block.split("\n");
     const timeIdx = lines.findIndex((l) => l.includes("-->"));
@@ -363,11 +394,30 @@ async function processSubtitle(subUrl, type, rawId, cfg) {
     }
 
     if (!body) continue;
+
+    if (cfg.incSongs) {
+      bracketSongRegex.lastIndex = 0;
+      let m;
+      while ((m = bracketSongRegex.exec(body)) !== null) {
+        if (m[2]) uniqueBracketTitles.add(m[2].trim());
+      }
+    }
+
     parsedCues.push({ timing, startSec, endSec, body, hasMusicSymbol });
   }
 
-  // Group consecutive song cues and resolve Song Name + Singer
-  const songLabels = new Map(); // cueIndex -> "🎵 Song: ... — ..."
+  // Resolve singers for bracketed quoted songs (up to 8 per episode in parallel)
+  const titleToArtist = new Map();
+  if (cfg.incSongs && uniqueBracketTitles.size > 0) {
+    const titles = Array.from(uniqueBracketTitles).slice(0, 8);
+    const artists = await Promise.all(titles.map((t) => lookupArtistByTitle(t)));
+    titles.forEach((t, idx) => {
+      if (artists[idx]) titleToArtist.set(t.toLowerCase(), artists[idx]);
+    });
+  }
+
+  // Group consecutive ♪ lyric cues and resolve Song Name + Singer
+  const songLabels = new Map();
   if (cfg.incSongs && !cfg.excLyrics) {
     const segments = [];
     let current = null;
@@ -387,7 +437,6 @@ async function processSubtitle(subUrl, type, rawId, cfg) {
       }
     }
 
-    // Lookup up to 5 distinct songs per subtitle file in parallel
     const toLookup = segments.slice(0, 5);
     const matches = await Promise.all(
       toLookup.map((seg) => identifySongFromLyric(seg.lyrics.join(" ")))
@@ -422,10 +471,24 @@ async function processSubtitle(subUrl, type, rawId, cfg) {
         body: songLabels.get(i),
       });
     }
+
     let textBody = cue.body;
+
+    // Enrich bracketed song cues like ["Brighter Days" playing] -> 🎵 ["Brighter Days" — Artist playing]
+    if (cfg.incSongs) {
+      textBody = textBody.replace(bracketSongRegex, (full, pre, title, post) => {
+        const artist = titleToArtist.get(title.trim().toLowerCase());
+        if (artist) {
+          return `🎵 [${pre}"${title}" — ${artist}${post}]`;
+        }
+        return `🎵 ${full}`;
+      });
+    }
+
     if (cfg.incSongs && cue.hasMusicSymbol && !textBody.startsWith("🎵")) {
       textBody = "🎵 " + textBody;
     }
+
     finalCues.push({ timing: cue.timing, body: textBody });
   }
 
@@ -475,7 +538,7 @@ async function buildInfoCards(type, rawId, cfg) {
     }
   } catch {}
 
-  // Wikidata Composer / Theme Song Card (helpful when SRT has no ♪ lyrics)
+  // Wikidata Composer / Theme Song Card
   if (cfg.incSongs) {
     try {
       const sparql = `SELECT ?composerLabel ?themeLabel WHERE {
@@ -486,7 +549,7 @@ async function buildInfoCards(type, rawId, cfg) {
       } LIMIT 1`;
       const wdRes = await fetch(
         `https://query.wikidata.org/sparql?format=json&query=${encodeURIComponent(sparql)}`,
-        { headers: { Accept: "application/sparql-results+json", "User-Agent": "SubsExtendedWorker/1.1" } }
+        { headers: { Accept: "application/sparql-results+json", "User-Agent": "SubsExtendedWorker/1.2" } }
       );
       if (wdRes.ok) {
         const wd = await wdRes.json();
@@ -573,7 +636,7 @@ function getConfigHtml(origin) {
 <body>
 <div class="wrap">
   <h1>Subtitles: <span>Extended</span></h1>
-  <div class="sub">3 Keyless OpenSubtitles Mirrors + Optional Wyzie & SubDL</div>
+  <div class="sub">OpenSubtitles v3 + Optional Wyzie (1,000/day) & SubDL (2,000/day)</div>
 
   <label class="field">Custom Addon Name
     <input type="text" id="name" value="Subs Extended" placeholder="e.g. My Extended Subs" />
@@ -620,8 +683,8 @@ function getConfigHtml(origin) {
   </label>
 
   <div class="preview">
-    🎬 Reacher (2022–) ⭐ 8.1/10<br/>
-    🎵 Song: "Police & Thieves" — The Clash<br/>
+    🎬 Shrinking (2023–) ⭐ 8.1/10<br/>
+    🎵 ["Brighter Days" — Artist playing]<br/>
     🟢 Show Status: Running
   </div>
 
@@ -630,7 +693,7 @@ function getConfigHtml(origin) {
   <label class="chk"><input type="checkbox" id="incCast" checked /> Cast (Top Actors)</label>
   <label class="chk"><input type="checkbox" id="incStatus" checked /> Show Status (Cancelled / Ended / Running)</label>
   <label class="chk"><input type="checkbox" id="incRecap" checked /> Previous Episode Recap</label>
-  <label class="chk"><input type="checkbox" id="incSongs" checked /> Identify Song Name & Singer (from ♪ lyrics + Composer)</label>
+  <label class="chk"><input type="checkbox" id="incSongs" checked /> Identify Song Name & Singer (from ["Song" playing] & ♪ lyrics)</label>
 
   <div class="section exc">Exclude / Clean</div>
   <label class="chk"><input type="checkbox" id="excAds" checked /> Advertising & Watermarks</label>
