@@ -33,9 +33,9 @@ export default {
     if (route === "manifest.json") {
       const manifest = {
         id: "community.subsextended." + simpleHash(cfg.name + cfg.lang + cfg.limit),
-        version: "1.3.0",
+        version: "1.5.0",
         name: cfg.name || "Subs Extended",
-        description: `Extended subtitles (${cfg.lang.toUpperCase()}) with Timestamped Song/Singer ID, Info Cards, Recaps, Show Status & Remaining Episodes.`,
+        description: `Extended subtitles (${cfg.lang.toUpperCase()}) with Opening Info/Cast/Facts/Recap, Top 5 Cast Spotlights in Dialogue Gaps & Remaining Episodes.`,
         resources: ["subtitles"],
         types: ["movie", "series"],
         idPrefixes: ["tt"],
@@ -89,6 +89,8 @@ function decodeConfig(str) {
     sdh: "prioritize",
     limit: 15,
     incInfo: true,
+    incIntroCast: true,
+    incFacts: true,
     incCast: true,
     incStatus: true,
     incRecap: true,
@@ -250,7 +252,7 @@ async function fetchSubtitles(type, rawId, cfg, origin, configStr) {
 async function fetchSubtitleText(subUrl) {
   try {
     const res = await fetch(subUrl, {
-      headers: { "User-Agent": "Mozilla/5.0 Stremio-SubsExtended/1.3" },
+      headers: { "User-Agent": "Mozilla/5.0 Stremio-SubsExtended/1.5" },
     });
     if (!res.ok) return "";
     if (subUrl.endsWith(".gz") && res.body) {
@@ -261,95 +263,6 @@ async function fetchSubtitleText(subUrl) {
   } catch {
     return "";
   }
-}
-
-// ---------------- SONG & SINGER IDENTIFICATION ----------------
-
-// Case A: Subtitle gives song title in quotes, e.g. ["Brighter Days" playing]
-async function lookupArtistByTitle(songTitle) {
-  const cleanTitle = songTitle.trim();
-  if (!cleanTitle) return null;
-
-  try {
-    const itRes = await fetch(
-      `https://itunes.apple.com/search?term=${encodeURIComponent(cleanTitle)}&media=music&entity=song&limit=6`
-    );
-    if (itRes.ok) {
-      const data = await itRes.json();
-      const list = data.results || [];
-      const exact =
-        list.find((t) => t.trackName && t.trackName.toLowerCase() === cleanTitle.toLowerCase()) ||
-        list.find((t) => t.trackName && t.trackName.toLowerCase().includes(cleanTitle.toLowerCase())) ||
-        list[0];
-      if (exact && exact.artistName) return exact.artistName;
-    }
-  } catch {}
-
-  try {
-    const dzRes = await fetch(
-      `https://api.deezer.com/search?q=track:"${encodeURIComponent(cleanTitle)}"&limit=3`
-    );
-    if (dzRes.ok) {
-      const dz = await dzRes.json();
-      const top = dz.data && dz.data[0];
-      if (top && top.artist && top.artist.name) return top.artist.name;
-    }
-  } catch {}
-
-  return null;
-}
-
-// Case B: Subtitle has sung lyrics with ♪ / ♫
-function extractLyricQuery(text) {
-  return text
-    .replace(/<[^>]+>/g, " ")
-    .replace(/\{\\[^}]+\}/g, " ")
-    .replace(/[♪♫#*"()\[\]]/g, " ")
-    .replace(/\b(music|song|singing|playing|instrumental|vocalizing)\b/gi, " ")
-    .replace(/\s+/g, " ")
-    .trim();
-}
-
-async function identifySongFromLyric(lyricSnippet) {
-  const words = lyricSnippet.split(" ").filter((w) => w.length > 1);
-  if (words.length < 3) return null;
-  const query = words.slice(0, 9).join(" ");
-
-  try {
-    const lrcRes = await fetch(
-      `https://lrclib.net/api/search?q=${encodeURIComponent(query)}`,
-      { headers: { "User-Agent": "SubsExtendedWorker/1.3" } }
-    );
-    if (lrcRes.ok) {
-      const tracks = await lrcRes.json();
-      if (Array.isArray(tracks) && tracks.length > 0) {
-        const best =
-          tracks.find(
-            (t) =>
-              t.plainLyrics &&
-              t.plainLyrics.toLowerCase().includes(words.slice(0, 4).join(" ").toLowerCase())
-          ) || tracks[0];
-        if (best && best.trackName && best.artistName) {
-          return { title: best.trackName, artist: best.artistName };
-        }
-      }
-    }
-  } catch {}
-
-  try {
-    const itRes = await fetch(
-      `https://itunes.apple.com/search?term=${encodeURIComponent(query)}&media=music&entity=song&limit=1`
-    );
-    if (itRes.ok) {
-      const data = await itRes.json();
-      const top = data.results && data.results[0];
-      if (top && top.trackName && top.artistName) {
-        return { title: top.trackName, artist: top.artistName };
-      }
-    }
-  } catch {}
-
-  return null;
 }
 
 // ---------------- SUBTITLE PROCESSING & INJECTION ----------------
@@ -366,11 +279,8 @@ async function processSubtitle(subUrl, type, rawId, cfg) {
   const blocks = text.split(/\n{2,}/).filter((b) => b.includes("-->"));
 
   const adRegex = /(opensubtitles|subscene|yify|addic7ed|subdl|synced\s*(and|&)?\s*corrected|www\.|https?:\/\/|advertise your product|support us and become vip)/i;
-  const bracketSongRegex = /\[([^\]]*?)["“]([^"”]{2,60})["”]([^\]]*?)\]/gi;
 
   const parsedCues = [];
-  const uniqueBracketTitles = new Set();
-
   for (const block of blocks) {
     const lines = block.split("\n");
     const timeIdx = lines.findIndex((l) => l.includes("-->"));
@@ -383,120 +293,114 @@ async function processSubtitle(subUrl, type, rawId, cfg) {
 
     let body = lines.slice(timeIdx + 1).join("\n").trim();
     if (cfg.excAds && adRegex.test(body)) continue;
-
-    const hasMusicSymbol = /[♪♫]/.test(body);
-    if (cfg.excLyrics && hasMusicSymbol) continue;
+    if (cfg.excLyrics && /[♪♫]/.test(body)) continue;
 
     if (cfg.excWeird) {
       body = body.replace(/\{\\[^}]+\}/g, "").replace(/<\/?font[^>]*>/gi, "").trim();
     }
 
+    if (cfg.incSongs && (/[♪♫]/.test(body) || /\[[^\]]*playing[^\]]*\]/i.test(body))) {
+      if (!body.startsWith("🎵")) body = "🎵 " + body;
+    }
+
     if (!body) continue;
-
-    if (cfg.incSongs) {
-      bracketSongRegex.lastIndex = 0;
-      let m;
-      while ((m = bracketSongRegex.exec(body)) !== null) {
-        if (m[2]) uniqueBracketTitles.add(m[2].trim());
-      }
-    }
-
-    parsedCues.push({ timing, startSec, endSec, body, hasMusicSymbol });
+    parsedCues.push({ timing, startSec, endSec, body });
   }
 
-  // Resolve singers for bracketed quoted songs (only shown at the timestamp of that cue)
-  const titleToArtist = new Map();
-  if (cfg.incSongs && uniqueBracketTitles.size > 0) {
-    const titles = Array.from(uniqueBracketTitles).slice(0, 8);
-    const artists = await Promise.all(titles.map((t) => lookupArtistByTitle(t)));
-    titles.forEach((t, idx) => {
-      if (artists[idx]) titleToArtist.set(t.toLowerCase(), artists[idx]);
-    });
-  }
+  parsedCues.sort((a, b) => a.startSec - b.startSec);
 
-  // Group consecutive ♪ lyric cues and resolve Song Name + Singer at exact song timestamp
-  const songLabels = new Map();
-  if (cfg.incSongs && !cfg.excLyrics) {
-    const segments = [];
-    let current = null;
-
-    for (let i = 0; i < parsedCues.length; i++) {
-      const cue = parsedCues[i];
-      if (!cue.hasMusicSymbol) continue;
-      const cleanLyric = extractLyricQuery(cue.body);
-      if (cleanLyric.split(" ").length < 3) continue;
-
-      if (!current || cue.startSec - current.lastSec > 18) {
-        current = { firstIdx: i, firstSec: cue.startSec, lastSec: cue.endSec, lyrics: [cleanLyric] };
-        segments.push(current);
-      } else {
-        current.lastSec = cue.endSec;
-        if (current.lyrics.length < 3) current.lyrics.push(cleanLyric);
-      }
-    }
-
-    const toLookup = segments.slice(0, 5);
-    const matches = await Promise.all(
-      toLookup.map((seg) => identifySongFromLyric(seg.lyrics.join(" ")))
-    );
-
-    toLookup.forEach((seg, idx) => {
-      const match = matches[idx];
-      if (match) {
-        songLabels.set(seg.firstIdx, `🎵 Song: "${match.title}" — ${match.artist}`);
-      }
-    });
-  }
-
-  // Assemble all cues with startSec so we can sort chronologically
   const finalCues = [];
+  const firstDialogueSec = parsedCues.length > 0 ? parsedCues[0].startSec : 35;
 
-  // 1. Intro Cards (Title/Rating, Cast, Show Status, Previous Episode Recap)
-  let introCursor = 1;
-  for (const card of metaBundle.introCards) {
-    finalCues.push({
-      startSec: introCursor,
-      timing: `${secToSrt(introCursor)} --> ${secToSrt(introCursor + 4.5)}`,
-      body: card,
-    });
-    introCursor += 5;
-  }
+  // 1. Opening Silent Sequence: Title/Rating, Cast Names, Fun Facts, Show Status, Previous Recap
+  let introCursor = 0.5;
+  if (metaBundle.introCards.length > 0) {
+    const availableIntro = firstDialogueSec > 3 ? firstDialogueSec - 0.8 : 30;
+    const defaultStep = 4.6;
+    const step =
+      metaBundle.introCards.length * defaultStep <= availableIntro
+        ? defaultStep
+        : Math.max(2.6, availableIntro / metaBundle.introCards.length);
+    const dur = Math.max(2.3, step - 0.3);
 
-  // 2. Main Dialogue & Timestamped Song Cues
-  let lastCueEndSec = introCursor;
-  for (let i = 0; i < parsedCues.length; i++) {
-    const cue = parsedCues[i];
-    if (cue.endSec > lastCueEndSec) lastCueEndSec = cue.endSec;
-
-    if (songLabels.has(i)) {
-      const bannerStart = cue.startSec;
-      const bannerEnd = Math.min(cue.endSec + 2, bannerStart + 4.5);
+    for (const card of metaBundle.introCards) {
       finalCues.push({
-        startSec: bannerStart,
-        timing: `${secToSrt(bannerStart)} --> ${secToSrt(bannerEnd)}`,
-        body: songLabels.get(i),
+        startSec: introCursor,
+        timing: `${secToSrt(introCursor)} --> ${secToSrt(introCursor + dur)}`,
+        body: card,
       });
+      introCursor += step;
     }
-
-    let textBody = cue.body;
-    if (cfg.incSongs) {
-      textBody = textBody.replace(bracketSongRegex, (full, pre, title, post) => {
-        const artist = titleToArtist.get(title.trim().toLowerCase());
-        if (artist) {
-          return `🎵 [${pre}"${title}" — ${artist}${post}]`;
-        }
-        return `🎵 ${full}`;
-      });
-    }
-
-    if (cfg.incSongs && cue.hasMusicSymbol && !textBody.startsWith("🎵")) {
-      textBody = "🎵 " + textBody;
-    }
-
-    finalCues.push({ startSec: cue.startSec, timing: cue.timing, body: textBody });
   }
 
-  // 3. Outro Cards at the End of the Episode (Remaining Seasons & Episodes)
+  // 2. Main Dialogue Cues
+  let lastCueEndSec = introCursor;
+  for (const cue of parsedCues) {
+    if (cue.endSec > lastCueEndSec) lastCueEndSec = cue.endSec;
+    finalCues.push({ startSec: cue.startSec, timing: cue.timing, body: cue.body });
+  }
+
+  // 3. Top 5 Cast Spotlights (Character, Cast Fact & Popular Previous Projects)
+  if (cfg.incCast && metaBundle.castCards.length > 0 && parsedCues.length >= 2) {
+    const remainingCastCards = [...metaBundle.castCards];
+
+    // If there is still extra silent time at the start after intro cards, slot Cast #1 there
+    if (firstDialogueSec - introCursor >= 6.2 && remainingCastCards.length > 0) {
+      const firstCard = remainingCastCards.shift();
+      const s = introCursor + 0.2;
+      const e = Math.min(firstDialogueSec - 0.5, s + 6.0);
+      finalCues.push({
+        startSec: s,
+        timing: `${secToSrt(s)} --> ${secToSrt(e)}`,
+        body: firstCard,
+      });
+      introCursor = e + 0.3;
+    }
+
+    if (remainingCastCards.length > 0) {
+      const minAllowedStart = Math.max(introCursor + 1.0, firstDialogueSec + 2.0);
+      const maxAllowedEnd = lastCueEndSec - 6.0;
+
+      const findGaps = (minGapSec) => {
+        const gaps = [];
+        for (let i = 0; i < parsedCues.length - 1; i++) {
+          const gapStart = parsedCues[i].endSec;
+          const gapEnd = parsedCues[i + 1].startSec;
+          if (gapStart < minAllowedStart || gapEnd > maxAllowedEnd) continue;
+          if (gapEnd - gapStart >= minGapSec) {
+            gaps.push({ gapStart, gapEnd, duration: gapEnd - gapStart });
+          }
+        }
+        return gaps;
+      };
+
+      let candidateGaps = findGaps(8.5);
+      if (candidateGaps.length < remainingCastCards.length) {
+        candidateGaps = findGaps(6.0);
+      }
+      if (candidateGaps.length < remainingCastCards.length) {
+        candidateGaps = findGaps(4.5);
+      }
+
+      const chosenGaps = pickDistributedGaps(candidateGaps, remainingCastCards.length);
+
+      chosenGaps.forEach((gap, idx) => {
+        const cardText = remainingCastCards[idx];
+        if (!cardText) return;
+        const displayStart = gap.gapStart + 1.0;
+        const displayEnd = Math.min(gap.gapEnd - 0.7, displayStart + 6.5);
+        if (displayEnd - displayStart >= 2.6) {
+          finalCues.push({
+            startSec: displayStart,
+            timing: `${secToSrt(displayStart)} --> ${secToSrt(displayEnd)}`,
+            body: cardText,
+          });
+        }
+      });
+    }
+  }
+
+  // 4. Outro Cards at the End of the Episode (Remaining Seasons & Episodes)
   let outroCursor = lastCueEndSec + 1.5;
   for (const card of metaBundle.outroCards) {
     finalCues.push({
@@ -511,6 +415,22 @@ async function processSubtitle(subUrl, type, rawId, cfg) {
   finalCues.sort((a, b) => a.startSec - b.startSec);
 
   return finalCues.map((c, i) => `${i + 1}\n${c.timing}\n${c.body}`).join("\n\n");
+}
+
+function pickDistributedGaps(gaps, count) {
+  if (gaps.length <= count) return gaps;
+  const picked = [];
+  const used = new Set();
+  for (let k = 0; k < count; k++) {
+    const targetIdx = Math.floor(((k + 0.5) * gaps.length) / count);
+    let idx = targetIdx;
+    while (used.has(idx) && idx + 1 < gaps.length) idx++;
+    if (!used.has(idx)) {
+      used.add(idx);
+      picked.push(gaps[idx]);
+    }
+  }
+  return picked.sort((a, b) => a.gapStart - b.gapStart);
 }
 
 function srtToSec(str) {
@@ -529,141 +449,417 @@ function secToSrt(sec) {
   return `${hrs}:${mins}:${secs},${ms}`;
 }
 
-// ---------------- INTRO & OUTRO METADATA CARDS ----------------
+function formatReadableDate(isoStr) {
+  if (!isoStr) return "";
+  const clean = isoStr.split("T")[0];
+  const [y, m, d] = clean.split("-").map(Number);
+  if (!y || !m || !d) return clean;
+  const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+  return `${months[m - 1]} ${d}, ${y}`;
+}
+
+// ---------------- METADATA, FUN FACTS & TOP 5 CAST BUILDER ----------------
 
 async function buildMetaBundle(type, rawId, cfg) {
   const introCards = [];
+  const castCards = [];
   const outroCards = [];
 
   const [imdbId, seasonStr, epStr] = rawId.split(":");
   const season = Number(seasonStr);
   const episode = Number(epStr);
 
-  let cinemetaMeta = null;
+  // Fetch Cinemeta & TVMaze show in parallel
+  const [cmData, tvShow] = await Promise.all([
+    fetchJson(`https://v3-cinemeta.strem.io/meta/${type}/${imdbId}.json`),
+    type === "series"
+      ? fetchJson(`https://api.tvmaze.com/lookup/shows?imdb=${imdbId}`)
+      : Promise.resolve(null),
+  ]);
 
-  // Fetch Cinemeta (Movies & Series)
-  if (cfg.incInfo || cfg.incCast || (type === "series" && cfg.incRemaining)) {
-    try {
-      const cmRes = await fetch(`https://v3-cinemeta.strem.io/meta/${type}/${imdbId}.json`);
-      if (cmRes.ok) {
-        const data = await cmRes.json();
-        cinemetaMeta = data.meta || null;
-        if (cinemetaMeta) {
-          if (cfg.incInfo) {
-            const rating = cinemetaMeta.imdbRating ? `⭐ ${cinemetaMeta.imdbRating}/10` : "";
-            const year = cinemetaMeta.releaseInfo || cinemetaMeta.year || "";
-            const runtime = cinemetaMeta.runtime ? `• ${cinemetaMeta.runtime}` : "";
-            introCards.push(`🎬 ${cinemetaMeta.name} (${year}) ${rating} ${runtime}`.trim());
-          }
-          if (cfg.incCast && Array.isArray(cinemetaMeta.cast) && cinemetaMeta.cast.length) {
-            introCards.push(`🎭 Cast: ${cinemetaMeta.cast.slice(0, 4).join(", ")}`);
-          }
-        }
-      }
-    } catch {}
+  const meta = cmData?.meta || null;
+  const currentTitle = (meta?.name || tvShow?.name || "").toLowerCase().trim();
+
+  // Fetch Top 5 Cast data early so we can include their names in the opening silent cards AND their detailed spotlights in gaps
+  let top5Actors = [];
+  if (cfg.incIntroCast || cfg.incCast) {
+    top5Actors = await getTop5ActorsBase(type, tvShow?.id, meta);
   }
 
-  // Fetch TVMaze for Series Status, Previous Episode Recap, and Remaining Seasons/Episodes
-  if (type === "series" && (cfg.incStatus || cfg.incRecap || cfg.incRemaining)) {
-    let show = null;
-    try {
-      const tvRes = await fetch(`https://api.tvmaze.com/lookup/shows?imdb=${imdbId}`);
-      if (tvRes.ok) show = await tvRes.json();
-    } catch {}
+  // 1. Intro Card A: Title, Year, IMDb Rating, Runtime
+  if (cfg.incInfo && meta) {
+    const rating = meta.imdbRating ? `⭐ ${meta.imdbRating}/10` : "";
+    const year = meta.releaseInfo || meta.year || "";
+    const runtime = meta.runtime ? `• ${meta.runtime}` : "";
+    introCards.push(`🎬 ${meta.name} (${year}) ${rating} ${runtime}`.trim());
+  }
 
-    if (show && cfg.incStatus && show.status) {
-      const badge =
-        show.status === "Ended"
-          ? "🔴 Show Status: Ended / Cancelled"
-          : show.status === "Running"
-          ? "🟢 Show Status: Running"
-          : `🟡 Show Status: ${show.status}`;
-      introCards.push(badge);
+  // 2. Intro Card B: First 5 Cast Names right in the opening silent window
+  if (cfg.incIntroCast && top5Actors.length > 0) {
+    introCards.push(`🎭 Cast: ${top5Actors.map((a) => a.name).join(", ")}`);
+  }
+
+  // 3. Intro Cards C & D: Show / Movie Fun Facts (Start Date, Network, Awards, Location, Source)
+  if (cfg.incFacts) {
+    const wdFacts = await fetchTitleWikidataFacts(imdbId);
+
+    const startBits = [];
+    if (type === "series" && tvShow?.premiered) {
+      const net = tvShow.webChannel?.name || tvShow.network?.name;
+      startBits.push(
+        `Started ${formatReadableDate(tvShow.premiered)}${net ? ` on ${net}` : ""}`
+      );
+    } else if (wdFacts.startDate) {
+      startBits.push(`Premiered ${formatReadableDate(wdFacts.startDate)}`);
+    } else if (meta?.released) {
+      startBits.push(`Released ${formatReadableDate(meta.released)}`);
     }
 
-    if (show && cfg.incRecap && season && episode > 1 && show.id) {
-      try {
-        const prevRes = await fetch(
-          `https://api.tvmaze.com/shows/${show.id}/episodebynumber?season=${season}&number=${episode - 1}`
-        );
-        if (prevRes.ok) {
-          const prev = await prevRes.json();
-          if (prev.summary) {
-            const clean = prev.summary.replace(/<[^>]+>/g, "").trim();
-            const shortRecap = clean.length > 140 ? clean.slice(0, 137) + "..." : clean;
-            introCards.push(`⏪ Previously (S${season}E${episode - 1}): ${shortRecap}`);
-          }
-        }
-      } catch {}
+    if (Array.isArray(meta?.director) && meta.director.length) {
+      startBits.push(`Dir: ${meta.director.slice(0, 2).join(", ")}`);
+    } else if (Array.isArray(meta?.writer) && meta.writer.length) {
+      startBits.push(`Created by ${meta.writer.slice(0, 2).join(", ")}`);
     }
 
-    // Calculate Remaining Seasons & Episodes for Outro Card
-    if (cfg.incRemaining && season >= 1 && episode >= 1) {
-      let episodeList = [];
+    if (startBits.length > 0) {
+      introCards.push(`💡 Fun Fact: ${startBits.join(" • ")}`);
+    }
 
-      // Primary: TVMaze full episode list
-      if (show && show.id) {
-        try {
-          const epRes = await fetch(`https://api.tvmaze.com/shows/${show.id}/episodes`);
-          if (epRes.ok) {
-            const eps = await epRes.json();
-            if (Array.isArray(eps)) {
-              episodeList = eps
-                .filter((e) => Number(e.season) >= 1 && Number(e.number) >= 1)
-                .map((e) => ({ season: Number(e.season), number: Number(e.number) }));
-            }
-          }
-        } catch {}
-      }
+    const triviaBits = [];
+    if (meta?.awards && !/^n\/a$/i.test(meta.awards.trim())) {
+      triviaBits.push(meta.awards.trim());
+    } else if (wdFacts.awards.length > 0) {
+      triviaBits.push(`Won ${wdFacts.awards.slice(0, 2).join(", ")}`);
+    }
+    if (wdFacts.basedOn) {
+      triviaBits.push(`Based on "${wdFacts.basedOn}"`);
+    }
+    if (wdFacts.location) {
+      triviaBits.push(`Filmed in ${wdFacts.location}`);
+    }
 
-      // Fallback: Cinemeta videos array
-      if (episodeList.length === 0 && cinemetaMeta && Array.isArray(cinemetaMeta.videos)) {
-        episodeList = cinemetaMeta.videos
-          .filter((v) => Number(v.season) >= 1 && Number(v.episode || v.number) >= 1)
-          .map((v) => ({
-            season: Number(v.season),
-            number: Number(v.episode || v.number),
-          }));
-      }
-
-      if (episodeList.length > 0) {
-        const remainingEps = episodeList.filter(
-          (e) => e.season > season || (e.season === season && e.number > episode)
-        );
-        const currentSeasonLeft = episodeList.filter(
-          (e) => e.season === season && e.number > episode
-        ).length;
-        const futureSeasons = new Set(
-          episodeList.filter((e) => e.season > season).map((e) => e.season)
-        );
-
-        const seasonsLeft = futureSeasons.size;
-        const episodesLeft = remainingEps.length;
-        const sWord = seasonsLeft === 1 ? "season" : "seasons";
-        const eWord = episodesLeft === 1 ? "episode" : "episodes";
-
-        if (episodesLeft === 0) {
-          const statusNote =
-            show?.status === "Ended"
-              ? "Series Finale • Show Ended"
-              : show?.status === "Running"
-              ? "All Aired Episodes Watched • Show Ongoing"
-              : "All Listed Episodes Watched";
-          outroCards.push(`🏁 0 seasons and 0 episodes left (${statusNote})`);
-        } else if (seasonsLeft > 0) {
-          outroCards.push(
-            `📺 Remaining: ${seasonsLeft} ${sWord} and ${episodesLeft} ${eWord} left (${currentSeasonLeft} left in S${season})`
-          );
-        } else {
-          outroCards.push(
-            `📺 Remaining: 0 seasons and ${episodesLeft} ${eWord} left (Final season)`
-          );
-        }
-      }
+    if (triviaBits.length > 0) {
+      const combined = triviaBits.join(" • ");
+      introCards.push(
+        `🏆 Trivia: ${combined.length > 135 ? combined.slice(0, 132) + "..." : combined}`
+      );
     }
   }
 
-  return { introCards, outroCards };
+  // 4. TVMaze Episodes (Used for Previous Episode Recap & Remaining Seasons/Episodes)
+  let tvEpisodes = [];
+  if (type === "series" && tvShow?.id && (cfg.incRecap || cfg.incRemaining)) {
+    const eps = await fetchJson(`https://api.tvmaze.com/shows/${tvShow.id}/episodes`);
+    if (Array.isArray(eps)) tvEpisodes = eps;
+  }
+
+  // 5. Intro Card E: Show Status (Cancelled / Ended / Running)
+  if (type === "series" && cfg.incStatus && tvShow?.status) {
+    const badge =
+      tvShow.status === "Ended"
+        ? "🔴 Show Status: Ended / Cancelled"
+        : tvShow.status === "Running"
+        ? "🟢 Show Status: Running"
+        : `🟡 Show Status: ${tvShow.status}`;
+    introCards.push(badge);
+  }
+
+  // 6. Intro Card F: Previous Episode Recap
+  if (type === "series" && cfg.incRecap && season && episode > 1 && tvEpisodes.length > 0) {
+    const prev = tvEpisodes.find(
+      (e) => Number(e.season) === season && Number(e.number) === episode - 1
+    );
+    if (prev?.summary) {
+      const clean = prev.summary.replace(/<[^>]+>/g, "").trim();
+      const shortRecap = clean.length > 140 ? clean.slice(0, 137) + "..." : clean;
+      introCards.push(`⏪ Previously (S${season}E${episode - 1}): ${shortRecap}`);
+    }
+  }
+
+  // 7. Build Detailed Top 5 Cast Spotlight Cards for Silent Gaps
+  if (cfg.incCast && top5Actors.length > 0) {
+    const spotlights = await buildTop5CastSpotlights(top5Actors, currentTitle, cfg.incFacts);
+    castCards.push(...spotlights);
+  }
+
+  // 8. Outro Card: Remaining Seasons & Episodes at the End of the Episode
+  if (type === "series" && cfg.incRemaining && season >= 1 && episode >= 1) {
+    let episodeList = tvEpisodes
+      .filter((e) => Number(e.season) >= 1 && Number(e.number) >= 1)
+      .map((e) => ({ season: Number(e.season), number: Number(e.number) }));
+
+    if (episodeList.length === 0 && Array.isArray(meta?.videos)) {
+      episodeList = meta.videos
+        .filter((v) => Number(v.season) >= 1 && Number(v.episode || v.number) >= 1)
+        .map((v) => ({
+          season: Number(v.season),
+          number: Number(v.episode || v.number),
+        }));
+    }
+
+    if (episodeList.length > 0) {
+      const remainingEps = episodeList.filter(
+        (e) => e.season > season || (e.season === season && e.number > episode)
+      );
+      const currentSeasonLeft = episodeList.filter(
+        (e) => e.season === season && e.number > episode
+      ).length;
+      const futureSeasons = new Set(
+        episodeList.filter((e) => e.season > season).map((e) => e.season)
+      );
+
+      const seasonsLeft = futureSeasons.size;
+      const episodesLeft = remainingEps.length;
+      const sWord = seasonsLeft === 1 ? "season" : "seasons";
+      const eWord = episodesLeft === 1 ? "episode" : "episodes";
+
+      if (episodesLeft === 0) {
+        const statusNote =
+          tvShow?.status === "Ended"
+            ? "Series Finale • Show Ended"
+            : tvShow?.status === "Running"
+            ? "All Aired Episodes Watched • Show Ongoing"
+            : "All Listed Episodes Watched";
+        outroCards.push(`🏁 0 seasons and 0 episodes left (${statusNote})`);
+      } else if (seasonsLeft > 0) {
+        outroCards.push(
+          `📺 Remaining: ${seasonsLeft} ${sWord} and ${episodesLeft} ${eWord} left (${currentSeasonLeft} left in S${season})`
+        );
+      } else {
+        outroCards.push(
+          `📺 Remaining: 0 seasons and ${episodesLeft} ${eWord} left (Final season)`
+        );
+      }
+    }
+  }
+
+  return { introCards, castCards, outroCards };
+}
+
+async function getTop5ActorsBase(type, tvMazeShowId, meta) {
+  let actors = [];
+
+  if (type === "series" && tvMazeShowId) {
+    const castData = await fetchJson(`https://api.tvmaze.com/shows/${tvMazeShowId}/cast`);
+    if (Array.isArray(castData) && castData.length > 0) {
+      const seen = new Set();
+      for (const entry of castData) {
+        const name = entry?.person?.name;
+        if (!name || seen.has(name)) continue;
+        seen.add(name);
+        actors.push({
+          name,
+          tvmazePersonId: entry.person.id,
+          character: entry.character?.name || "",
+          birthday: entry.person.birthday || "",
+          country: entry.person.country?.name || "",
+        });
+        if (actors.length >= 5) break;
+      }
+    }
+  }
+
+  if (actors.length === 0 && Array.isArray(meta?.cast)) {
+    actors = meta.cast.slice(0, 5).map((name) => ({
+      name,
+      tvmazePersonId: null,
+      character: "",
+      birthday: "",
+      country: "",
+    }));
+  }
+
+  return actors;
+}
+
+async function buildTop5CastSpotlights(actors, currentTitle, includeFact) {
+  const [tvmazeCreditsList, wdActorMap] = await Promise.all([
+    Promise.all(
+      actors.map((a) =>
+        a.tvmazePersonId
+          ? fetchJson(`https://api.tvmaze.com/people/${a.tvmazePersonId}/castcredits?embed=show`)
+          : Promise.resolve([])
+      )
+    ),
+    fetchActorsWikidataBatch(actors.map((a) => a.name)),
+  ]);
+
+  return actors.map((actor, idx) => {
+    const projects = [];
+    const seenProj = new Set();
+    if (currentTitle) seenProj.add(currentTitle);
+
+    const wdInfo = wdActorMap.get(actor.name.toLowerCase());
+    if (wdInfo?.works) {
+      for (const w of wdInfo.works) {
+        const key = w.toLowerCase().trim();
+        if (!key || seenProj.has(key)) continue;
+        seenProj.add(key);
+        projects.push(w);
+        if (projects.length >= 3) break;
+      }
+    }
+
+    const credits = Array.isArray(tvmazeCreditsList[idx]) ? tvmazeCreditsList[idx] : [];
+    const sortedShows = credits
+      .filter((c) => !c.self && c._embedded?.show?.name)
+      .map((c) => ({
+        name: c._embedded.show.name,
+        rating: Number(c._embedded.show.rating?.average || 0),
+      }))
+      .sort((a, b) => b.rating - a.rating);
+
+    for (const s of sortedShows) {
+      const key = s.name.toLowerCase().trim();
+      if (!key || seenProj.has(key)) continue;
+      seenProj.add(key);
+      projects.push(s.name);
+      if (projects.length >= 3) break;
+    }
+
+    let header = `🎭 ${actor.name}`;
+    if (actor.character) header += ` (${actor.character})`;
+
+    if (includeFact) {
+      const birthYear = (wdInfo?.dob || actor.birthday || "").slice(0, 4);
+      const place = wdInfo?.pob || actor.country || "";
+      if (place && birthYear) {
+        header += ` • ${place}, ${birthYear}`;
+      } else if (wdInfo?.award) {
+        header += ` • ${wdInfo.award}`;
+      } else if (birthYear) {
+        header += ` • b. ${birthYear}`;
+      }
+    }
+
+    if (projects.length > 0) {
+      return `${header}\n🎬 Known for: ${projects.slice(0, 3).join(", ")}`;
+    }
+    return header;
+  });
+}
+
+// ---------------- WIKIDATA HELPERS (KEYLESS) ----------------
+
+async function fetchTitleWikidataFacts(imdbId) {
+  const result = { startDate: "", location: "", basedOn: "", awards: [] };
+  try {
+    const sparql = `SELECT ?pubDate ?startDate ?locationLabel ?basedOnLabel ?awardLabel WHERE {
+      ?item wdt:P345 "${imdbId}".
+      OPTIONAL { ?item wdt:P577 ?pubDate. }
+      OPTIONAL { ?item wdt:P580 ?startDate. }
+      OPTIONAL { ?item wdt:P915 ?location. }
+      OPTIONAL { ?item wdt:P144 ?basedOn. }
+      OPTIONAL { ?item wdt:P166 ?award. }
+      SERVICE wikibase:label { bd:serviceParam wikibase:language "en". }
+    } LIMIT 8`;
+
+    const res = await fetch(
+      `https://query.wikidata.org/sparql?format=json&query=${encodeURIComponent(sparql)}`,
+      {
+        headers: {
+          Accept: "application/sparql-results+json",
+          "User-Agent": "SubsExtendedWorker/1.5 (Stremio Addon)",
+        },
+        signal: AbortSignal.timeout(3500),
+      }
+    );
+    if (!res.ok) return result;
+    const data = await res.json();
+    const rows = data.results?.bindings || [];
+
+    const awardSet = new Set();
+    for (const r of rows) {
+      if (!result.startDate && r.startDate?.value) result.startDate = r.startDate.value;
+      if (!result.startDate && r.pubDate?.value) result.startDate = r.pubDate.value;
+      if (!result.location && r.locationLabel?.value && !/^Q\d+$/.test(r.locationLabel.value)) {
+        result.location = r.locationLabel.value;
+      }
+      if (!result.basedOn && r.basedOnLabel?.value && !/^Q\d+$/.test(r.basedOnLabel.value)) {
+        result.basedOn = r.basedOnLabel.value;
+      }
+      if (r.awardLabel?.value && !/^Q\d+$/.test(r.awardLabel.value)) {
+        awardSet.add(r.awardLabel.value);
+      }
+    }
+    result.awards = Array.from(awardSet);
+  } catch {}
+  return result;
+}
+
+async function fetchActorsWikidataBatch(actorNames) {
+  const map = new Map();
+  if (!actorNames.length) return map;
+
+  try {
+    const escapedValues = actorNames
+      .map((n) => `"${n.replace(/["\\]/g, "")}"@en`)
+      .join(" ");
+
+    const sparql = `SELECT ?actorName ?dob ?pobLabel ?workLabel ?awardLabel WHERE {
+      VALUES ?actorName { ${escapedValues} }
+      ?actor rdfs:label ?actorName;
+             wdt:P31 wd:Q5;
+             wdt:P106 ?occ.
+      VALUES ?occ { wd:Q33999 wd:Q10800557 wd:Q10798782 }
+      OPTIONAL { ?actor wdt:P569 ?dob. }
+      OPTIONAL { ?actor wdt:P19 ?pob. }
+      OPTIONAL { ?actor wdt:P800 ?work. }
+      OPTIONAL { ?actor wdt:P166 ?award. }
+      SERVICE wikibase:label { bd:serviceParam wikibase:language "en". }
+    } LIMIT 50`;
+
+    const res = await fetch(
+      `https://query.wikidata.org/sparql?format=json&query=${encodeURIComponent(sparql)}`,
+      {
+        headers: {
+          Accept: "application/sparql-results+json",
+          "User-Agent": "SubsExtendedWorker/1.5 (Stremio Addon)",
+        },
+        signal: AbortSignal.timeout(4000),
+      }
+    );
+    if (!res.ok) return map;
+    const data = await res.json();
+    const rows = data.results?.bindings || [];
+
+    for (const r of rows) {
+      const rawName = r.actorName?.value;
+      if (!rawName) continue;
+      const key = rawName.toLowerCase();
+      if (!map.has(key)) {
+        map.set(key, { dob: "", pob: "", works: [], award: "" });
+      }
+      const entry = map.get(key);
+      if (!entry.dob && r.dob?.value) entry.dob = r.dob.value;
+      if (!entry.pob && r.pobLabel?.value && !/^Q\d+$/.test(r.pobLabel.value)) {
+        entry.pob = r.pobLabel.value;
+      }
+      if (r.workLabel?.value && !/^Q\d+$/.test(r.workLabel.value)) {
+        if (!entry.works.includes(r.workLabel.value)) {
+          entry.works.push(r.workLabel.value);
+        }
+      }
+      if (!entry.award && r.awardLabel?.value && !/^Q\d+$/.test(r.awardLabel.value)) {
+        entry.award = r.awardLabel.value;
+      }
+    }
+  } catch {}
+
+  return map;
+}
+
+async function fetchJson(url) {
+  try {
+    const res = await fetch(url, {
+      headers: { "User-Agent": "SubsExtendedWorker/1.5" },
+      signal: AbortSignal.timeout(4000),
+    });
+    if (!res.ok) return null;
+    return await res.json();
+  } catch {
+    return null;
+  }
 }
 
 // ---------------- CONFIGURATION UI ----------------
@@ -693,7 +889,7 @@ function getConfigHtml(origin) {
   .row { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
   .chk { display: flex; align-items: center; gap: 10px; padding: 7px 0; cursor: pointer; font-size: 0.95rem; }
   .chk input { width: 18px; height: 18px; accent-color: var(--accent); cursor: pointer; }
-  .preview { background: #090a10; border: 1px solid var(--border); border-radius: 10px; padding: 14px; text-align: center; margin: 16px 0; font-size: 0.88rem; line-height: 1.55; }
+  .preview { background: #090a10; border: 1px solid var(--border); border-radius: 10px; padding: 14px; text-align: center; margin: 16px 0; font-size: 0.86rem; line-height: 1.55; }
   .btn { width: 100%; padding: 13px; border: none; border-radius: 10px; font-size: 1rem; font-weight: 700; cursor: pointer; margin-top: 10px; }
   .btn-primary { background: var(--accent); color: #111; }
   .btn-secondary { background: #262940; color: var(--text); }
@@ -744,7 +940,7 @@ function getConfigHtml(origin) {
 
   <label class="field">SDH (Hearing Impaired) Preference
     <select id="sdh">
-      <option value="prioritize" selected>Prioritize SDH (Best for Song ID)</option>
+      <option value="prioritize" selected>Prioritize SDH</option>
       <option value="only">Only SDH</option>
       <option value="exclude">Exclude SDH</option>
     </select>
@@ -752,17 +948,20 @@ function getConfigHtml(origin) {
 
   <div class="preview">
     🎬 Shrinking (2023–) ⭐ 8.1/10<br/>
-    🎵 ["Brighter Days" — Artist playing] (at song timestamp)<br/>
-    📺 Remaining: 2 seasons and 28 episodes left (at episode end)
+    🎭 Cast: Jason Segel, Harrison Ford, Jessica Williams...<br/>
+    💡 Fun Fact: Started Jan 27, 2023 on Apple TV+<br/>
+    📺 Remaining: 2 seasons and 28 episodes left
   </div>
 
   <div class="section">Include in Subtitles</div>
-  <label class="chk"><input type="checkbox" id="incInfo" checked /> Info card (Title, Year, IMDb Rating, Runtime)</label>
-  <label class="chk"><input type="checkbox" id="incCast" checked /> Cast (Top Actors)</label>
+  <label class="chk"><input type="checkbox" id="incInfo" checked /> Opening Info Card (Title, Year, IMDb Rating, Runtime)</label>
+  <label class="chk"><input type="checkbox" id="incIntroCast" checked /> Opening Cast List (Top 5 Cast Names at Start)</label>
+  <label class="chk"><input type="checkbox" id="incFacts" checked /> Show & Cast Fun Facts (Start date, Awards, Trivia & Actor info)</label>
+  <label class="chk"><input type="checkbox" id="incCast" checked /> Top 5 Cast Spotlights & Popular Projects (in silent gaps)</label>
   <label class="chk"><input type="checkbox" id="incStatus" checked /> Show Status (Cancelled / Ended / Running)</label>
   <label class="chk"><input type="checkbox" id="incRecap" checked /> Previous Episode Recap</label>
   <label class="chk"><input type="checkbox" id="incRemaining" checked /> Remaining Seasons & Episodes (at end of episode)</label>
-  <label class="chk"><input type="checkbox" id="incSongs" checked /> Identify Song Name & Singer (only when song plays)</label>
+  <label class="chk"><input type="checkbox" id="incSongs" checked /> Highlight Music / Song Cues (🎵 at timestamp)</label>
 
   <div class="section exc">Exclude / Clean</div>
   <label class="chk"><input type="checkbox" id="excAds" checked /> Advertising & Watermarks</label>
@@ -784,6 +983,8 @@ function getConfigHtml(origin) {
       sdh: document.getElementById("sdh").value,
       limit: Number(document.getElementById("limit").value),
       incInfo: document.getElementById("incInfo").checked,
+      incIntroCast: document.getElementById("incIntroCast").checked,
+      incFacts: document.getElementById("incFacts").checked,
       incCast: document.getElementById("incCast").checked,
       incStatus: document.getElementById("incStatus").checked,
       incRecap: document.getElementById("incRecap").checked,
