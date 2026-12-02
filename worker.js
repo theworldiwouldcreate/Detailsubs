@@ -33,9 +33,9 @@ export default {
     if (route === "manifest.json") {
       const manifest = {
         id: "community.subsextended." + simpleHash(cfg.name + cfg.lang + cfg.limit),
-        version: "1.2.0",
+        version: "1.3.0",
         name: cfg.name || "Subs Extended",
-        description: `Extended subtitles (${cfg.lang.toUpperCase()}) with Song/Singer ID, Info Cards, Recaps, Show Status & Ad Cleaning.`,
+        description: `Extended subtitles (${cfg.lang.toUpperCase()}) with Timestamped Song/Singer ID, Info Cards, Recaps, Show Status & Remaining Episodes.`,
         resources: ["subtitles"],
         types: ["movie", "series"],
         idPrefixes: ["tt"],
@@ -92,6 +92,7 @@ function decodeConfig(str) {
     incCast: true,
     incStatus: true,
     incRecap: true,
+    incRemaining: true,
     incSongs: true,
     excAds: true,
     excWeird: true,
@@ -249,7 +250,7 @@ async function fetchSubtitles(type, rawId, cfg, origin, configStr) {
 async function fetchSubtitleText(subUrl) {
   try {
     const res = await fetch(subUrl, {
-      headers: { "User-Agent": "Mozilla/5.0 Stremio-SubsExtended/1.2" },
+      headers: { "User-Agent": "Mozilla/5.0 Stremio-SubsExtended/1.3" },
     });
     if (!res.ok) return "";
     if (subUrl.endsWith(".gz") && res.body) {
@@ -264,12 +265,11 @@ async function fetchSubtitleText(subUrl) {
 
 // ---------------- SONG & SINGER IDENTIFICATION ----------------
 
-// Case A: Subtitle already gives song title in quotes, e.g. ["Brighter Days" playing]
+// Case A: Subtitle gives song title in quotes, e.g. ["Brighter Days" playing]
 async function lookupArtistByTitle(songTitle) {
   const cleanTitle = songTitle.trim();
   if (!cleanTitle) return null;
 
-  // 1. iTunes Search API (Keyless)
   try {
     const itRes = await fetch(
       `https://itunes.apple.com/search?term=${encodeURIComponent(cleanTitle)}&media=music&entity=song&limit=6`
@@ -285,7 +285,6 @@ async function lookupArtistByTitle(songTitle) {
     }
   } catch {}
 
-  // 2. Deezer Search API fallback (Keyless)
   try {
     const dzRes = await fetch(
       `https://api.deezer.com/search?q=track:"${encodeURIComponent(cleanTitle)}"&limit=3`
@@ -319,7 +318,7 @@ async function identifySongFromLyric(lyricSnippet) {
   try {
     const lrcRes = await fetch(
       `https://lrclib.net/api/search?q=${encodeURIComponent(query)}`,
-      { headers: { "User-Agent": "SubsExtendedWorker/1.2" } }
+      { headers: { "User-Agent": "SubsExtendedWorker/1.3" } }
     );
     if (lrcRes.ok) {
       const tracks = await lrcRes.json();
@@ -356,9 +355,9 @@ async function identifySongFromLyric(lyricSnippet) {
 // ---------------- SUBTITLE PROCESSING & INJECTION ----------------
 
 async function processSubtitle(subUrl, type, rawId, cfg) {
-  const [subRes, metaCards] = await Promise.all([
+  const [subRes, metaBundle] = await Promise.all([
     fetchSubtitleText(subUrl),
-    buildInfoCards(type, rawId, cfg),
+    buildMetaBundle(type, rawId, cfg),
   ]);
 
   if (!subRes) return "1\n00:00:01,000 --> 00:00:05,000\nSubtitle failed to load.\n";
@@ -367,7 +366,6 @@ async function processSubtitle(subUrl, type, rawId, cfg) {
   const blocks = text.split(/\n{2,}/).filter((b) => b.includes("-->"));
 
   const adRegex = /(opensubtitles|subscene|yify|addic7ed|subdl|synced\s*(and|&)?\s*corrected|www\.|https?:\/\/|advertise your product|support us and become vip)/i;
-  // Matches ["Brighter Days" playing], [“Song Name” continues playing], etc.
   const bracketSongRegex = /\[([^\]]*?)["“]([^"”]{2,60})["”]([^\]]*?)\]/gi;
 
   const parsedCues = [];
@@ -406,7 +404,7 @@ async function processSubtitle(subUrl, type, rawId, cfg) {
     parsedCues.push({ timing, startSec, endSec, body, hasMusicSymbol });
   }
 
-  // Resolve singers for bracketed quoted songs (up to 8 per episode in parallel)
+  // Resolve singers for bracketed quoted songs (only shown at the timestamp of that cue)
   const titleToArtist = new Map();
   if (cfg.incSongs && uniqueBracketTitles.size > 0) {
     const titles = Array.from(uniqueBracketTitles).slice(0, 8);
@@ -416,7 +414,7 @@ async function processSubtitle(subUrl, type, rawId, cfg) {
     });
   }
 
-  // Group consecutive ♪ lyric cues and resolve Song Name + Singer
+  // Group consecutive ♪ lyric cues and resolve Song Name + Singer at exact song timestamp
   const songLabels = new Map();
   if (cfg.incSongs && !cfg.excLyrics) {
     const segments = [];
@@ -450,31 +448,37 @@ async function processSubtitle(subUrl, type, rawId, cfg) {
     });
   }
 
-  // Build final cue list
+  // Assemble all cues with startSec so we can sort chronologically
   const finalCues = [];
-  let cursorSec = 1;
-  for (const card of metaCards) {
+
+  // 1. Intro Cards (Title/Rating, Cast, Show Status, Previous Episode Recap)
+  let introCursor = 1;
+  for (const card of metaBundle.introCards) {
     finalCues.push({
-      timing: `${secToSrt(cursorSec)} --> ${secToSrt(cursorSec + 4.5)}`,
+      startSec: introCursor,
+      timing: `${secToSrt(introCursor)} --> ${secToSrt(introCursor + 4.5)}`,
       body: card,
     });
-    cursorSec += 5;
+    introCursor += 5;
   }
 
+  // 2. Main Dialogue & Timestamped Song Cues
+  let lastCueEndSec = introCursor;
   for (let i = 0; i < parsedCues.length; i++) {
     const cue = parsedCues[i];
+    if (cue.endSec > lastCueEndSec) lastCueEndSec = cue.endSec;
+
     if (songLabels.has(i)) {
-      const bannerStart = Math.max(0.5, cue.startSec - 0.2);
-      const bannerEnd = Math.min(cue.endSec + 1.5, bannerStart + 4.5);
+      const bannerStart = cue.startSec;
+      const bannerEnd = Math.min(cue.endSec + 2, bannerStart + 4.5);
       finalCues.push({
+        startSec: bannerStart,
         timing: `${secToSrt(bannerStart)} --> ${secToSrt(bannerEnd)}`,
         body: songLabels.get(i),
       });
     }
 
     let textBody = cue.body;
-
-    // Enrich bracketed song cues like ["Brighter Days" playing] -> 🎵 ["Brighter Days" — Artist playing]
     if (cfg.incSongs) {
       textBody = textBody.replace(bracketSongRegex, (full, pre, title, post) => {
         const artist = titleToArtist.get(title.trim().toLowerCase());
@@ -489,8 +493,22 @@ async function processSubtitle(subUrl, type, rawId, cfg) {
       textBody = "🎵 " + textBody;
     }
 
-    finalCues.push({ timing: cue.timing, body: textBody });
+    finalCues.push({ startSec: cue.startSec, timing: cue.timing, body: textBody });
   }
+
+  // 3. Outro Cards at the End of the Episode (Remaining Seasons & Episodes)
+  let outroCursor = lastCueEndSec + 1.5;
+  for (const card of metaBundle.outroCards) {
+    finalCues.push({
+      startSec: outroCursor,
+      timing: `${secToSrt(outroCursor)} --> ${secToSrt(outroCursor + 6)}`,
+      body: card,
+    });
+    outroCursor += 6.5;
+  }
+
+  // Sort strictly chronologically
+  finalCues.sort((a, b) => a.startSec - b.startSec);
 
   return finalCues.map((c, i) => `${i + 1}\n${c.timing}\n${c.body}`).join("\n\n");
 }
@@ -511,91 +529,141 @@ function secToSrt(sec) {
   return `${hrs}:${mins}:${secs},${ms}`;
 }
 
-async function buildInfoCards(type, rawId, cfg) {
-  const cards = [];
-  if (!cfg.incInfo && !cfg.incCast && !cfg.incStatus && !cfg.incRecap && !cfg.incSongs) return cards;
+// ---------------- INTRO & OUTRO METADATA CARDS ----------------
+
+async function buildMetaBundle(type, rawId, cfg) {
+  const introCards = [];
+  const outroCards = [];
 
   const [imdbId, seasonStr, epStr] = rawId.split(":");
   const season = Number(seasonStr);
   const episode = Number(epStr);
 
-  // Cinemeta (Title, Year, Rating, Runtime, Cast)
-  try {
-    const cmRes = await fetch(`https://v3-cinemeta.strem.io/meta/${type}/${imdbId}.json`);
-    if (cmRes.ok) {
-      const { meta } = await cmRes.json();
-      if (meta) {
-        if (cfg.incInfo) {
-          const rating = meta.imdbRating ? `⭐ ${meta.imdbRating}/10` : "";
-          const year = meta.releaseInfo || meta.year || "";
-          const runtime = meta.runtime ? `• ${meta.runtime}` : "";
-          cards.push(`🎬 ${meta.name} (${year}) ${rating} ${runtime}`.trim());
-        }
-        if (cfg.incCast && Array.isArray(meta.cast) && meta.cast.length) {
-          cards.push(`🎭 Cast: ${meta.cast.slice(0, 4).join(", ")}`);
-        }
-      }
-    }
-  } catch {}
+  let cinemetaMeta = null;
 
-  // Wikidata Composer / Theme Song Card
-  if (cfg.incSongs) {
+  // Fetch Cinemeta (Movies & Series)
+  if (cfg.incInfo || cfg.incCast || (type === "series" && cfg.incRemaining)) {
     try {
-      const sparql = `SELECT ?composerLabel ?themeLabel WHERE {
-        ?item wdt:P345 "${imdbId}".
-        OPTIONAL { ?item wdt:P86 ?composer. }
-        OPTIONAL { ?item wdt:P942 ?theme. }
-        SERVICE wikibase:label { bd:serviceParam wikibase:language "en". }
-      } LIMIT 1`;
-      const wdRes = await fetch(
-        `https://query.wikidata.org/sparql?format=json&query=${encodeURIComponent(sparql)}`,
-        { headers: { Accept: "application/sparql-results+json", "User-Agent": "SubsExtendedWorker/1.2" } }
-      );
-      if (wdRes.ok) {
-        const wd = await wdRes.json();
-        const row = wd.results?.bindings?.[0];
-        const parts = [];
-        if (row?.themeLabel?.value) parts.push(`Theme: ${row.themeLabel.value}`);
-        if (row?.composerLabel?.value) parts.push(`Music: ${row.composerLabel.value}`);
-        if (parts.length) cards.push(`🎼 ${parts.join(" • ")}`);
-      }
-    } catch {}
-  }
-
-  // TVMaze for Series Status & Previous Episode Recap
-  if (type === "series" && (cfg.incStatus || cfg.incRecap)) {
-    try {
-      const tvRes = await fetch(`https://api.tvmaze.com/lookup/shows?imdb=${imdbId}`);
-      if (tvRes.ok) {
-        const show = await tvRes.json();
-        if (cfg.incStatus && show.status) {
-          const badge =
-            show.status === "Ended"
-              ? "🔴 Show Status: Ended / Cancelled"
-              : show.status === "Running"
-              ? "🟢 Show Status: Running"
-              : `🟡 Show Status: ${show.status}`;
-          cards.push(badge);
-        }
-
-        if (cfg.incRecap && season && episode > 1 && show.id) {
-          const prevRes = await fetch(
-            `https://api.tvmaze.com/shows/${show.id}/episodebynumber?season=${season}&number=${episode - 1}`
-          );
-          if (prevRes.ok) {
-            const prev = await prevRes.json();
-            if (prev.summary) {
-              const clean = prev.summary.replace(/<[^>]+>/g, "").trim();
-              const shortRecap = clean.length > 140 ? clean.slice(0, 137) + "..." : clean;
-              cards.push(`⏪ Previously (S${season}E${episode - 1}): ${shortRecap}`);
-            }
+      const cmRes = await fetch(`https://v3-cinemeta.strem.io/meta/${type}/${imdbId}.json`);
+      if (cmRes.ok) {
+        const data = await cmRes.json();
+        cinemetaMeta = data.meta || null;
+        if (cinemetaMeta) {
+          if (cfg.incInfo) {
+            const rating = cinemetaMeta.imdbRating ? `⭐ ${cinemetaMeta.imdbRating}/10` : "";
+            const year = cinemetaMeta.releaseInfo || cinemetaMeta.year || "";
+            const runtime = cinemetaMeta.runtime ? `• ${cinemetaMeta.runtime}` : "";
+            introCards.push(`🎬 ${cinemetaMeta.name} (${year}) ${rating} ${runtime}`.trim());
+          }
+          if (cfg.incCast && Array.isArray(cinemetaMeta.cast) && cinemetaMeta.cast.length) {
+            introCards.push(`🎭 Cast: ${cinemetaMeta.cast.slice(0, 4).join(", ")}`);
           }
         }
       }
     } catch {}
   }
 
-  return cards;
+  // Fetch TVMaze for Series Status, Previous Episode Recap, and Remaining Seasons/Episodes
+  if (type === "series" && (cfg.incStatus || cfg.incRecap || cfg.incRemaining)) {
+    let show = null;
+    try {
+      const tvRes = await fetch(`https://api.tvmaze.com/lookup/shows?imdb=${imdbId}`);
+      if (tvRes.ok) show = await tvRes.json();
+    } catch {}
+
+    if (show && cfg.incStatus && show.status) {
+      const badge =
+        show.status === "Ended"
+          ? "🔴 Show Status: Ended / Cancelled"
+          : show.status === "Running"
+          ? "🟢 Show Status: Running"
+          : `🟡 Show Status: ${show.status}`;
+      introCards.push(badge);
+    }
+
+    if (show && cfg.incRecap && season && episode > 1 && show.id) {
+      try {
+        const prevRes = await fetch(
+          `https://api.tvmaze.com/shows/${show.id}/episodebynumber?season=${season}&number=${episode - 1}`
+        );
+        if (prevRes.ok) {
+          const prev = await prevRes.json();
+          if (prev.summary) {
+            const clean = prev.summary.replace(/<[^>]+>/g, "").trim();
+            const shortRecap = clean.length > 140 ? clean.slice(0, 137) + "..." : clean;
+            introCards.push(`⏪ Previously (S${season}E${episode - 1}): ${shortRecap}`);
+          }
+        }
+      } catch {}
+    }
+
+    // Calculate Remaining Seasons & Episodes for Outro Card
+    if (cfg.incRemaining && season >= 1 && episode >= 1) {
+      let episodeList = [];
+
+      // Primary: TVMaze full episode list
+      if (show && show.id) {
+        try {
+          const epRes = await fetch(`https://api.tvmaze.com/shows/${show.id}/episodes`);
+          if (epRes.ok) {
+            const eps = await epRes.json();
+            if (Array.isArray(eps)) {
+              episodeList = eps
+                .filter((e) => Number(e.season) >= 1 && Number(e.number) >= 1)
+                .map((e) => ({ season: Number(e.season), number: Number(e.number) }));
+            }
+          }
+        } catch {}
+      }
+
+      // Fallback: Cinemeta videos array
+      if (episodeList.length === 0 && cinemetaMeta && Array.isArray(cinemetaMeta.videos)) {
+        episodeList = cinemetaMeta.videos
+          .filter((v) => Number(v.season) >= 1 && Number(v.episode || v.number) >= 1)
+          .map((v) => ({
+            season: Number(v.season),
+            number: Number(v.episode || v.number),
+          }));
+      }
+
+      if (episodeList.length > 0) {
+        const remainingEps = episodeList.filter(
+          (e) => e.season > season || (e.season === season && e.number > episode)
+        );
+        const currentSeasonLeft = episodeList.filter(
+          (e) => e.season === season && e.number > episode
+        ).length;
+        const futureSeasons = new Set(
+          episodeList.filter((e) => e.season > season).map((e) => e.season)
+        );
+
+        const seasonsLeft = futureSeasons.size;
+        const episodesLeft = remainingEps.length;
+        const sWord = seasonsLeft === 1 ? "season" : "seasons";
+        const eWord = episodesLeft === 1 ? "episode" : "episodes";
+
+        if (episodesLeft === 0) {
+          const statusNote =
+            show?.status === "Ended"
+              ? "Series Finale • Show Ended"
+              : show?.status === "Running"
+              ? "All Aired Episodes Watched • Show Ongoing"
+              : "All Listed Episodes Watched";
+          outroCards.push(`🏁 0 seasons and 0 episodes left (${statusNote})`);
+        } else if (seasonsLeft > 0) {
+          outroCards.push(
+            `📺 Remaining: ${seasonsLeft} ${sWord} and ${episodesLeft} ${eWord} left (${currentSeasonLeft} left in S${season})`
+          );
+        } else {
+          outroCards.push(
+            `📺 Remaining: 0 seasons and ${episodesLeft} ${eWord} left (Final season)`
+          );
+        }
+      }
+    }
+  }
+
+  return { introCards, outroCards };
 }
 
 // ---------------- CONFIGURATION UI ----------------
@@ -625,7 +693,7 @@ function getConfigHtml(origin) {
   .row { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
   .chk { display: flex; align-items: center; gap: 10px; padding: 7px 0; cursor: pointer; font-size: 0.95rem; }
   .chk input { width: 18px; height: 18px; accent-color: var(--accent); cursor: pointer; }
-  .preview { background: #090a10; border: 1px solid var(--border); border-radius: 10px; padding: 14px; text-align: center; margin: 16px 0; font-size: 0.9rem; line-height: 1.5; }
+  .preview { background: #090a10; border: 1px solid var(--border); border-radius: 10px; padding: 14px; text-align: center; margin: 16px 0; font-size: 0.88rem; line-height: 1.55; }
   .btn { width: 100%; padding: 13px; border: none; border-radius: 10px; font-size: 1rem; font-weight: 700; cursor: pointer; margin-top: 10px; }
   .btn-primary { background: var(--accent); color: #111; }
   .btn-secondary { background: #262940; color: var(--text); }
@@ -684,8 +752,8 @@ function getConfigHtml(origin) {
 
   <div class="preview">
     🎬 Shrinking (2023–) ⭐ 8.1/10<br/>
-    🎵 ["Brighter Days" — Artist playing]<br/>
-    🟢 Show Status: Running
+    🎵 ["Brighter Days" — Artist playing] (at song timestamp)<br/>
+    📺 Remaining: 2 seasons and 28 episodes left (at episode end)
   </div>
 
   <div class="section">Include in Subtitles</div>
@@ -693,7 +761,8 @@ function getConfigHtml(origin) {
   <label class="chk"><input type="checkbox" id="incCast" checked /> Cast (Top Actors)</label>
   <label class="chk"><input type="checkbox" id="incStatus" checked /> Show Status (Cancelled / Ended / Running)</label>
   <label class="chk"><input type="checkbox" id="incRecap" checked /> Previous Episode Recap</label>
-  <label class="chk"><input type="checkbox" id="incSongs" checked /> Identify Song Name & Singer (from ["Song" playing] & ♪ lyrics)</label>
+  <label class="chk"><input type="checkbox" id="incRemaining" checked /> Remaining Seasons & Episodes (at end of episode)</label>
+  <label class="chk"><input type="checkbox" id="incSongs" checked /> Identify Song Name & Singer (only when song plays)</label>
 
   <div class="section exc">Exclude / Clean</div>
   <label class="chk"><input type="checkbox" id="excAds" checked /> Advertising & Watermarks</label>
@@ -718,6 +787,7 @@ function getConfigHtml(origin) {
       incCast: document.getElementById("incCast").checked,
       incStatus: document.getElementById("incStatus").checked,
       incRecap: document.getElementById("incRecap").checked,
+      incRemaining: document.getElementById("incRemaining").checked,
       incSongs: document.getElementById("incSongs").checked,
       excAds: document.getElementById("excAds").checked,
       excWeird: document.getElementById("excWeird").checked,
