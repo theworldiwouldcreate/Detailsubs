@@ -36,9 +36,9 @@ export default {
     if (route === "manifest.json") {
       const manifest = {
         id: "community.detailsubs." + simpleHash(cfg.name + cfg.lang + cfg.limit),
-        version: "2.0.0",
+        version: "2.1.0",
         name: cfg.name || "DetailSubs",
-        description: `DetailSubs (${cfg.lang.toUpperCase()}): First-mention character trivia, budget/ROI, Oscars, crew, Wikipedia BTS trivia, soundtracks & remaining episodes.`,
+        description: `DetailSubs (${cfg.lang.toUpperCase()}): Rich cast & crew trivia, first-mention character triggers, budget/ROI, Oscars, Wikipedia BTS trivia & remaining episodes.`,
         logo: ADDON_LOGO_URL,
         resources: ["subtitles"],
         types: ["movie", "series"],
@@ -93,6 +93,7 @@ function decodeConfig(str) {
     lang: "en",
     sdh: "prioritize",
     limit: 15,
+    density: "rich", // rich | balanced | light
     incInfo: true,
     incIntroCast: true,
     incCharMention: true,
@@ -258,7 +259,7 @@ async function fetchSubtitles(type, rawId, cfg, origin, configStr) {
 async function fetchSubtitleText(subUrl) {
   try {
     const res = await fetch(subUrl, {
-      headers: { "User-Agent": "Mozilla/5.0 Stremio-DetailSubs/2.0" },
+      headers: { "User-Agent": "Mozilla/5.0 Stremio-DetailSubs/2.1" },
       signal: AbortSignal.timeout(6000),
     });
     if (!res.ok) return "";
@@ -275,7 +276,7 @@ async function fetchSubtitleText(subUrl) {
 // ---------------- CACHED METADATA LOADER ----------------
 
 async function getCachedMetaBundle(type, rawId, cfg, ctx) {
-  const cacheKeyUrl = `https://detailsubs.cache/meta/v2/${type}/${encodeURIComponent(rawId)}?omdb=${cfg.omdbKey ? "1" : "0"}`;
+  const cacheKeyUrl = `https://detailsubs.cache/meta/v3/${type}/${encodeURIComponent(rawId)}?omdb=${cfg.omdbKey ? "1" : "0"}`;
   const cache = caches.default;
 
   try {
@@ -350,7 +351,7 @@ async function processSubtitle(subUrl, type, rawId, cfg, ctx) {
 
   parsedCues.sort((a, b) => a.startSec - b.startSec);
 
-  // Build selected card lists based on user's checkboxes
+  // Build selected card lists
   const introCards = [];
   if (cfg.incInfo && rawMeta.infoCard) introCards.push(rawMeta.infoCard);
   if (cfg.incIntroCast && rawMeta.introCastCard) introCards.push(rawMeta.introCastCard);
@@ -362,7 +363,7 @@ async function processSubtitle(subUrl, type, rawId, cfg, ctx) {
   if (cfg.incSoundtrack && rawMeta.soundtrackCard) outroCards.push(rawMeta.soundtrackCard);
   if (cfg.incRemaining && rawMeta.remainingCard) outroCards.push(rawMeta.remainingCard);
 
-  // Occupied intervals (all original cues + injected cards) with strict 0.45s safety margin
+  // Strict collision-free timeline with 0.30s safety margin
   const occupied = parsedCues.map((c) => ({ start: c.startSec, end: c.endSec }));
   const finalCues = parsedCues.map((c) => ({
     startSec: c.startSec,
@@ -370,8 +371,8 @@ async function processSubtitle(subUrl, type, rawId, cfg, ctx) {
     body: c.body,
   }));
 
-  const canPlace = (start, end, pad = 0.45) => {
-    if (start < 0.35 || end - start < 2.4) return false;
+  const canPlace = (start, end, pad = 0.3) => {
+    if (start < 0.3 || end - start < 2.1) return false;
     for (const iv of occupied) {
       if (end + pad > iv.start && start - pad < iv.end) return false;
     }
@@ -383,7 +384,7 @@ async function processSubtitle(subUrl, type, rawId, cfg, ctx) {
     finalCues.push({
       startSec: start,
       timing: `${secToSrt(start)} --> ${secToSrt(end)}`,
-      body,
+      body: wrapCardText(body),
     });
   };
 
@@ -393,16 +394,16 @@ async function processSubtitle(subUrl, type, rawId, cfg, ctx) {
 
   // 1. Place Opening Intro Cards before first dialogue line
   const queuedIntro = [...introCards];
-  if (queuedIntro.length > 0 && firstDialogueSec >= 3.6) {
-    const availablePre = firstDialogueSec - 0.95;
-    const maxPreFit = Math.floor(availablePre / 3.1);
+  if (queuedIntro.length > 0 && firstDialogueSec >= 3.2) {
+    const availablePre = firstDialogueSec - 0.7;
+    const maxPreFit = Math.floor(availablePre / 2.8);
     if (maxPreFit > 0) {
       const count = Math.min(queuedIntro.length, maxPreFit);
-      const step = Math.min(4.8, availablePre / count);
-      const dur = Math.max(2.6, step - 0.3);
-      let cursor = 0.5;
+      const step = Math.min(4.6, availablePre / count);
+      const dur = Math.max(2.4, step - 0.25);
+      let cursor = 0.45;
       for (let i = 0; i < count; i++) {
-        if (canPlace(cursor, cursor + dur, 0.45)) {
+        if (canPlace(cursor, cursor + dur, 0.3)) {
           reserve(cursor, cursor + dur, queuedIntro.shift());
         }
         cursor += step;
@@ -410,12 +411,12 @@ async function processSubtitle(subUrl, type, rawId, cfg, ctx) {
     }
   }
 
-  // Collect all clean silent pauses between dialogues (>= 4.2s)
+  // Collect all silent pauses between dialogues (>= 2.8s)
   const rawGaps = [];
   for (let i = 0; i < parsedCues.length - 1; i++) {
     const gapStart = parsedCues[i].endSec;
     const gapEnd = parsedCues[i + 1].startSec;
-    if (gapEnd - gapStart >= 4.2) {
+    if (gapEnd - gapStart >= 2.8) {
       rawGaps.push({ gapStart, gapEnd, duration: gapEnd - gapStart });
     }
   }
@@ -425,31 +426,38 @@ async function processSubtitle(subUrl, type, rawId, cfg, ctx) {
   if (queuedIntro.length > 0 && rawGaps.length > 0) {
     for (const gap of rawGaps) {
       if (queuedIntro.length === 0) break;
-      let cursor = gap.gapStart + 0.55;
-      const limitEnd = gap.gapEnd - 0.55;
-      while (queuedIntro.length > 0 && limitEnd - cursor >= 2.8) {
-        const dur = Math.min(4.5, limitEnd - cursor);
-        if (canPlace(cursor, cursor + dur, 0.45)) {
+      let cursor = gap.gapStart + 0.35;
+      const limitEnd = gap.gapEnd - 0.35;
+      while (queuedIntro.length > 0 && limitEnd - cursor >= 2.3) {
+        const dur = Math.min(4.4, limitEnd - cursor);
+        if (canPlace(cursor, cursor + dur, 0.3)) {
           reserve(cursor, cursor + dur, queuedIntro.shift());
           lastInjectedStart = cursor;
-          cursor += dur + 0.35;
+          cursor += dur + 0.3;
         } else {
-          cursor += 0.5;
+          cursor += 0.4;
         }
       }
     }
   }
 
-  // 3. Anti-Overwhelm Mid-Show Budget & Spacing Scheduler
+  // 3. Density & Spacing Settings (Rich = more facts & cast/crew info without overlapping)
+  const density = cfg.density || "rich";
   const totalMinutes = Math.max(15, lastCueEndSec / 60);
-  // Cap total mid-show cards (~1 card per 8.5 mins, max 12) and enforce >= 35s spacing
-  const maxMidCards = Math.min(12, Math.max(4, Math.floor(totalMinutes / 8.5)));
-  const minCooldownSec = 35;
+
+  const maxMidCards =
+    density === "light"
+      ? Math.min(8, Math.max(4, Math.floor(totalMinutes / 10)))
+      : density === "balanced"
+      ? Math.min(16, Math.max(7, Math.floor(totalMinutes / 5.5)))
+      : Math.min(26, Math.max(11, Math.floor(totalMinutes / 3.5))); // "rich"
+
+  const minCooldownSec = density === "light" ? 36 : density === "balanced" ? 24 : 16;
   const placedMidStarts = [];
 
   const isWellSpaced = (candidateStart) => {
-    if (candidateStart < Math.max(lastInjectedStart + 12, firstDialogueSec + 4)) return false;
-    if (candidateStart > lastCueEndSec - 12) return false;
+    if (candidateStart < Math.max(lastInjectedStart + 8, firstDialogueSec + 3)) return false;
+    if (candidateStart > lastCueEndSec - 8) return false;
     for (const t of placedMidStarts) {
       if (Math.abs(candidateStart - t) < minCooldownSec) return false;
     }
@@ -469,19 +477,18 @@ async function processSubtitle(subUrl, type, rawId, cfg, ctx) {
 
       const mentionSec = findFirstCharacterMention(parsedCues, charObj.tokens);
       if (mentionSec !== null) {
-        // Find nearest silent gap within 65 seconds after the character is mentioned
         const targetGap = rawGaps.find(
           (g) =>
             g.gapStart >= mentionSec - 0.5 &&
-            g.gapStart <= mentionSec + 65 &&
-            g.duration >= 4.4 &&
-            isWellSpaced(g.gapStart + 0.65)
+            g.gapStart <= mentionSec + 75 &&
+            g.duration >= 2.9 &&
+            isWellSpaced(g.gapStart + 0.38)
         );
 
         if (targetGap) {
-          const s = targetGap.gapStart + 0.65;
-          const e = Math.min(targetGap.gapEnd - 0.55, s + 6.2);
-          if (canPlace(s, e, 0.45)) {
+          const s = targetGap.gapStart + 0.38;
+          const e = Math.min(targetGap.gapEnd - 0.35, s + 6.2);
+          if (canPlace(s, e, 0.3)) {
             reserve(s, e, charObj.card);
             placedMidStarts.push(s);
             midPlacedCount++;
@@ -493,30 +500,52 @@ async function processSubtitle(subUrl, type, rawId, cfg, ctx) {
     }
   }
 
-  // 3B. Build balanced pool of remaining mid-show cards (Ratings/Oscars, Budget/ROI, Facts, Crew, Wiki BTS, Unmentioned Cast)
-  const midPool = [];
-  if (cfg.incAwards && rawMeta.awardsCard) midPool.push(rawMeta.awardsCard);
-  if (cfg.incFacts && rawMeta.financeCard) midPool.push(rawMeta.financeCard);
-  if (cfg.incCrew && Array.isArray(rawMeta.crewCards)) midPool.push(...rawMeta.crewCards);
-  if (cfg.incFacts && rawMeta.detailsFactCard) midPool.push(rawMeta.detailsFactCard);
-  if (cfg.incWikiTrivia && Array.isArray(rawMeta.wikiTriviaCards)) {
-    midPool.push(...rawMeta.wikiTriviaCards);
+  // 3B. Interleave all remaining trivia categories so cast, crew, film facts & Wiki BTS appear evenly
+  const castQueue = cfg.incCharMention ? unmentionedActors.map((u) => u.card) : [];
+  const crewQueue = cfg.incCrew && Array.isArray(rawMeta.crewCards) ? [...rawMeta.crewCards] : [];
+  const filmFactQueue = [];
+  if (cfg.incAwards && rawMeta.awardsCard) filmFactQueue.push(rawMeta.awardsCard);
+  if (cfg.incFacts && rawMeta.financeCard) filmFactQueue.push(rawMeta.financeCard);
+  if (cfg.incFacts && rawMeta.detailsFactCard) filmFactQueue.push(rawMeta.detailsFactCard);
+  if (cfg.incFacts && rawMeta.studioFactCard) filmFactQueue.push(rawMeta.studioFactCard);
+  if (cfg.incFacts && Array.isArray(rawMeta.actorTriviaCards)) {
+    filmFactQueue.push(...rawMeta.actorTriviaCards);
   }
-  if (cfg.incCharMention && unmentionedActors.length > 0) {
-    for (const u of unmentionedActors) midPool.push(u.card);
+  const wikiQueue =
+    cfg.incWikiTrivia && Array.isArray(rawMeta.wikiTriviaCards)
+      ? [...rawMeta.wikiTriviaCards]
+      : [];
+
+  // Round-robin interleave so every category gets airtime
+  const midPool = [];
+  while (
+    castQueue.length > 0 ||
+    crewQueue.length > 0 ||
+    filmFactQueue.length > 0 ||
+    wikiQueue.length > 0
+  ) {
+    if (filmFactQueue.length > 0) midPool.push(filmFactQueue.shift());
+    if (castQueue.length > 0) midPool.push(castQueue.shift());
+    if (wikiQueue.length > 0) midPool.push(wikiQueue.shift());
+    if (crewQueue.length > 0) midPool.push(crewQueue.shift());
   }
 
   const remainingBudget = Math.max(0, maxMidCards - midPlacedCount);
   const cardsToDistribute = midPool.slice(0, remainingBudget);
 
   if (cardsToDistribute.length > 0 && rawGaps.length > 0) {
-    // Prefer larger pauses (>= 6.8s) first, then >= 4.6s
+    // Prefer larger pauses first, then relax down to 2.85s pauses
     let usableGaps = rawGaps.filter(
-      (g) => g.duration >= 6.8 && isWellSpaced(g.gapStart + 0.7)
+      (g) => g.duration >= 5.5 && isWellSpaced(g.gapStart + 0.4)
     );
     if (usableGaps.length < cardsToDistribute.length) {
       usableGaps = rawGaps.filter(
-        (g) => g.duration >= 4.6 && isWellSpaced(g.gapStart + 0.7)
+        (g) => g.duration >= 3.8 && isWellSpaced(g.gapStart + 0.4)
+      );
+    }
+    if (usableGaps.length < cardsToDistribute.length) {
+      usableGaps = rawGaps.filter(
+        (g) => g.duration >= 2.85 && isWellSpaced(g.gapStart + 0.4)
       );
     }
 
@@ -524,9 +553,9 @@ async function processSubtitle(subUrl, type, rawId, cfg, ctx) {
     for (let i = 0; i < chosenGaps.length; i++) {
       const gap = chosenGaps[i];
       const card = cardsToDistribute[i];
-      const s = gap.gapStart + 0.7;
-      const e = Math.min(gap.gapEnd - 0.55, s + 6.5);
-      if (isWellSpaced(s) && canPlace(s, e, 0.45)) {
+      const s = gap.gapStart + 0.4;
+      const e = Math.min(gap.gapEnd - 0.35, s + 6.4);
+      if (isWellSpaced(s) && canPlace(s, e, 0.3)) {
         reserve(s, e, card);
         placedMidStarts.push(s);
         midPlacedCount++;
@@ -534,10 +563,10 @@ async function processSubtitle(subUrl, type, rawId, cfg, ctx) {
     }
   }
 
-  // 4. End-Credits / Outro Cards (Soundtrack/Theme + Remaining Seasons & Episodes)
+  // 4. End-Credits / Outro Cards
   let outroCursor = lastCueEndSec + 1.5;
   for (const card of outroCards) {
-    if (canPlace(outroCursor, outroCursor + 6.5, 0.45)) {
+    if (canPlace(outroCursor, outroCursor + 6.5, 0.3)) {
       reserve(outroCursor, outroCursor + 6.5, card);
     }
     outroCursor += 7.0;
@@ -547,6 +576,26 @@ async function processSubtitle(subUrl, type, rawId, cfg, ctx) {
   finalCues.sort((a, b) => a.startSec - b.startSec);
 
   return finalCues.map((c, i) => `${i + 1}\n${c.timing}\n${c.body}`).join("\n\n");
+}
+
+function wrapCardText(text) {
+  if (!text || text.includes("\n") || text.length <= 74) return text;
+  const mid = Math.floor(text.length / 2);
+  let splitAt = -1;
+  for (let offset = 0; offset < 24; offset++) {
+    if (text[mid + offset] === " ") {
+      splitAt = mid + offset;
+      break;
+    }
+    if (text[mid - offset] === " ") {
+      splitAt = mid - offset;
+      break;
+    }
+  }
+  if (splitAt > 20 && splitAt < text.length - 15) {
+    return `${text.slice(0, splitAt)}\n${text.slice(splitAt + 1)}`;
+  }
+  return text;
 }
 
 function findFirstCharacterMention(parsedCues, tokens) {
@@ -620,14 +669,15 @@ async function buildRawMetaBundle(type, rawId, cfg) {
   const season = Number(seasonStr);
   const episode = Number(epStr);
 
-  // Parallel lightweight fetches: Cinemeta + TVMaze + Wikidata Core + Wikidata Oscars + optional OMDb
-  const [cmData, tvShow, wdCore, wdOscars, omdbData] = await Promise.all([
+  // 1. Parallel fetches: Cinemeta, TVMaze, Wikidata Core (single aggregated row), Wikidata Cast+Roles, Wikidata Awards, OMDb
+  const [cmData, tvShow, wdCore, wdCastList, wdOscars, omdbData] = await Promise.all([
     fetchJson(`https://v3-cinemeta.strem.io/meta/${type}/${imdbId}.json`),
     type === "series"
       ? fetchJson(`https://api.tvmaze.com/lookup/shows?imdb=${imdbId}`)
       : Promise.resolve(null),
     fetchWikidataTitleCore(imdbId),
-    fetchWikidataOscars(imdbId),
+    fetchWikidataCastAndRoles(imdbId),
+    fetchWikidataAwards(imdbId),
     cfg.omdbKey && cfg.omdbKey.trim()
       ? fetchJson(`https://www.omdbapi.com/?i=${imdbId}&apikey=${encodeURIComponent(cfg.omdbKey.trim())}`)
       : Promise.resolve(null),
@@ -638,31 +688,33 @@ async function buildRawMetaBundle(type, rawId, cfg) {
   const currentTitleLower = titleName.toLowerCase().trim();
   const yearStr = String(meta?.year || (meta?.releaseInfo || "").slice(0, 4) || "");
 
-  // Fetch Wikipedia BTS trivia + TVMaze episodes + Top 5 Actors in parallel
-  const [wikiTriviaCards, tvEpisodes, top5Actors] = await Promise.all([
-    fetchWikipediaProductionTrivia(wdCore.enwikiTitle, titleName, yearStr, type),
+  // 2. Fetch Wikipedia Rich BTS Trivia + TVMaze Episodes + Top 8 Actors in parallel
+  const [wikiTriviaCards, tvEpisodes, topActors] = await Promise.all([
+    fetchWikipediaRichTrivia(wdCore.enwikiTitle, titleName, yearStr, type),
     type === "series" && tvShow?.id
       ? fetchJson(`https://api.tvmaze.com/shows/${tvShow.id}/episodes`)
       : Promise.resolve([]),
-    getTop5ActorsBase(type, tvShow?.id, meta),
+    buildTop8Actors(type, tvShow?.id, meta, wdCastList),
   ]);
 
-  // Batch fetch notable works (P800) for Top 5 Cast + Director + Composer + Cinematographer in ONE query
-  const directorName = wdCore.director || (Array.isArray(meta?.director) ? meta.director[0] : "");
-  const composerName = wdCore.composer || "";
-  const cinematographerName = wdCore.cinematographer || "";
+  // 3. Collect all Cast + Crew names to fetch their top famous movies/shows in ONE fast query
+  const directorName = wdCore.directors[0] || (Array.isArray(meta?.director) ? meta.director[0] : "");
+  const writerName = wdCore.writers[0] || (Array.isArray(meta?.writer) ? meta.writer[0] : "");
+  const composerName = wdCore.composers[0] || "";
+  const cinematographerName = wdCore.cinematographers[0] || "";
 
   const allPeopleNames = [
-    ...top5Actors.map((a) => a.name),
+    ...topActors.map((a) => a.name),
     directorName,
+    writerName,
     composerName,
     cinematographerName,
   ].filter(Boolean);
 
   const [wdWorksMap, tvmazeCreditsList] = await Promise.all([
-    fetchPeopleWorksBatch(allPeopleNames),
+    fetchPeopleFamousWorksBatch(allPeopleNames),
     Promise.all(
-      top5Actors.map((a) =>
+      topActors.map((a) =>
         a.tvmazePersonId
           ? fetchJson(`https://api.tvmaze.com/people/${a.tvmazePersonId}/castcredits?embed=show`)
           : Promise.resolve([])
@@ -675,15 +727,17 @@ async function buildRawMetaBundle(type, rawId, cfg) {
     const seen = new Set();
     if (currentTitleLower) seen.add(currentTitleLower);
 
+    // Primary: Wikidata popularity-ranked films & TV series
     const wdList = wdWorksMap.get(personName.toLowerCase()) || [];
     for (const w of wdList) {
       const k = w.toLowerCase().trim();
-      if (!k || seen.has(k)) continue;
+      if (!k || seen.has(k) || k.includes(currentTitleLower)) continue;
       seen.add(k);
       works.push(w);
       if (works.length >= 2) break;
     }
 
+    // Secondary: TVMaze highest-rated TV shows
     if (works.length < 2 && actorIdx >= 0 && Array.isArray(tvmazeCreditsList[actorIdx])) {
       const sorted = tvmazeCreditsList[actorIdx]
         .filter((c) => !c.self && c._embedded?.show?.name)
@@ -695,7 +749,7 @@ async function buildRawMetaBundle(type, rawId, cfg) {
 
       for (const s of sorted) {
         const k = s.name.toLowerCase().trim();
-        if (!k || seen.has(k)) continue;
+        if (!k || seen.has(k) || k.includes(currentTitleLower)) continue;
         seen.add(k);
         works.push(s.name);
         if (works.length >= 2) break;
@@ -714,9 +768,11 @@ async function buildRawMetaBundle(type, rawId, cfg) {
     infoCard = `🎬 ${meta.name} (${year}) ${rating} ${runtime}`.trim();
   }
 
-  // 2. Opening Cast List
+  // 2. Opening Cast List (Top 5)
   const introCastCard =
-    top5Actors.length > 0 ? `🎭 Cast: ${top5Actors.map((a) => a.name).join(", ")}` : "";
+    topActors.length > 0
+      ? `🎭 Cast: ${topActors.slice(0, 5).map((a) => a.name).join(", ")}`
+      : "";
 
   // 3. Opening Start Date / Network / Creator Fact
   let startFactCard = "";
@@ -731,8 +787,8 @@ async function buildRawMetaBundle(type, rawId, cfg) {
   }
   if (directorName) {
     startBits.push(`Dir: ${directorName}`);
-  } else if (Array.isArray(meta?.writer) && meta.writer.length) {
-    startBits.push(`Created by ${meta.writer.slice(0, 2).join(", ")}`);
+  } else if (writerName) {
+    startBits.push(`Created by ${writerName}`);
   }
   if (startBits.length > 0) startFactCard = `💡 ${startBits.join(" • ")}`;
 
@@ -760,8 +816,8 @@ async function buildRawMetaBundle(type, rawId, cfg) {
     }
   }
 
-  // 6. Character First-Mention Cards
-  const characters = top5Actors.map((actor, idx) => {
+  // 6. Top 8 Character First-Mention Cards + Actor Bio Trivia Cards
+  const characters = topActors.map((actor, idx) => {
     const works = getNotableWorks(actor.name, idx);
     const workSuffix = works.length > 0 ? ` (${works.join(", ")})` : "";
     const card = actor.character
@@ -775,11 +831,27 @@ async function buildRawMetaBundle(type, rawId, cfg) {
     };
   });
 
-  // 7. Crew Cards (Director, Composer, Cinematographer)
+  const actorTriviaCards = [];
+  for (const actor of topActors.slice(0, 4)) {
+    const birthYear = (actor.dob || "").slice(0, 4);
+    if (actor.pob && birthYear) {
+      const rolePart = actor.character ? ` (${actor.character})` : "";
+      actorTriviaCards.push(
+        `🌟 ${actor.name}${rolePart} was born in ${actor.pob} in ${birthYear}`
+      );
+    }
+  }
+
+  // 7. Crew Cards (Director, Writer, Composer, Cinematographer)
   const crewCards = [];
   if (directorName) {
     const w = getNotableWorks(directorName);
     crewCards.push(`🎥 Directed by ${directorName}${w.length ? ` (${w.join(", ")})` : ""}`);
+  }
+  if (writerName && writerName !== directorName) {
+    const w = getNotableWorks(writerName);
+    const label = type === "series" ? "Created/Written by" : "Written by";
+    crewCards.push(`✍️ ${label} ${writerName}${w.length ? ` (${w.join(", ")})` : ""}`);
   }
   if (composerName) {
     const w = getNotableWorks(composerName);
@@ -820,11 +892,23 @@ async function buildRawMetaBundle(type, rawId, cfg) {
     detailBits.push(`📍 Filmed in ${wdCore.locations.slice(0, 2).join(", ")}`);
   }
   if (detailBits.length > 0) {
-    const joined = detailBits.join(" • ");
-    detailsFactCard = joined.length > 135 ? joined.slice(0, 132) + "..." : joined;
+    detailsFactCard = detailBits.join(" • ");
   }
 
-  // 10. Oscar Counts & Multi-Source Ratings Card
+  // 10. Studio & Narrative Setting Card
+  let studioFactCard = "";
+  const studioBits = [];
+  if (wdCore.prodCompanies.length > 0) {
+    studioBits.push(`🏢 Produced by ${wdCore.prodCompanies.slice(0, 2).join(", ")}`);
+  }
+  if (wdCore.narrativeLocations.length > 0) {
+    studioBits.push(`🗺️ Set in ${wdCore.narrativeLocations.slice(0, 2).join(", ")}`);
+  }
+  if (studioBits.length > 0) {
+    studioFactCard = studioBits.join(" • ");
+  }
+
+  // 11. Oscar Counts, Major Awards & Multi-Source Ratings Card
   let awardsCard = "";
   const awardBits = [];
   if (wdOscars.oscarWins > 0) {
@@ -858,7 +942,7 @@ async function buildRawMetaBundle(type, rawId, cfg) {
     awardsCard = awardBits.join("\n");
   }
 
-  // 11. Outro Soundtrack & Theme Card
+  // 12. Outro Soundtrack & Theme Card
   let soundtrackCard = "";
   const soundBits = [];
   if (wdCore.theme) soundBits.push(`Theme: "${wdCore.theme}"`);
@@ -868,7 +952,7 @@ async function buildRawMetaBundle(type, rawId, cfg) {
     soundtrackCard = `🎶 ${soundBits.join(" · ")}`;
   }
 
-  // 12. Outro Remaining Seasons & Episodes Card
+  // 13. Outro Remaining Seasons & Episodes Card
   let remainingCard = "";
   if (type === "series" && season >= 1 && episode >= 1) {
     let episodeList = Array.isArray(tvEpisodes)
@@ -925,9 +1009,11 @@ async function buildRawMetaBundle(type, rawId, cfg) {
     statusCard,
     recapCard,
     characters,
+    actorTriviaCards,
     crewCards,
     financeCard,
     detailsFactCard,
+    studioFactCard,
     awardsCard,
     wikiTriviaCards,
     soundtrackCard,
@@ -958,9 +1044,15 @@ function extractCharacterTokens(characterName) {
   return tokens.slice(0, 3);
 }
 
-async function getTop5ActorsBase(type, tvMazeShowId, meta) {
+async function buildTop8Actors(type, tvMazeShowId, meta, wdCastList) {
+  const wdMap = new Map();
+  for (const item of wdCastList || []) {
+    wdMap.set(item.name.toLowerCase(), item);
+  }
+
   let actors = [];
 
+  // 1. For Series: TVMaze gives exact billed cast + character names + person IDs
   if (type === "series" && tvMazeShowId) {
     const castData = await fetchJson(`https://api.tvmaze.com/shows/${tvMazeShowId}/cast`);
     if (Array.isArray(castData) && castData.length > 0) {
@@ -969,28 +1061,56 @@ async function getTop5ActorsBase(type, tvMazeShowId, meta) {
         const name = entry?.person?.name;
         if (!name || seen.has(name)) continue;
         seen.add(name);
+        const wd = wdMap.get(name.toLowerCase());
         actors.push({
           name,
           tvmazePersonId: entry.person.id,
-          character: entry.character?.name || "",
+          character: entry.character?.name || wd?.character || "",
+          dob: entry.person.birthday || wd?.dob || "",
+          pob: entry.person.country?.name || wd?.pob || "",
         });
-        if (actors.length >= 5) break;
+        if (actors.length >= 8) break;
       }
     }
   }
 
-  if (actors.length === 0 && Array.isArray(meta?.cast)) {
-    actors = meta.cast.slice(0, 5).map((name) => ({
-      name,
-      tvmazePersonId: null,
-      character: "",
-    }));
+  // 2. For Movies (or TVMaze fallback): merge Cinemeta cast order with Wikidata character roles & bios
+  if (actors.length === 0) {
+    const seen = new Set();
+    const cmCast = Array.isArray(meta?.cast) ? meta.cast : [];
+    for (const name of cmCast) {
+      if (!name || seen.has(name)) continue;
+      seen.add(name);
+      const wd = wdMap.get(name.toLowerCase());
+      actors.push({
+        name,
+        tvmazePersonId: null,
+        character: wd?.character || "",
+        dob: wd?.dob || "",
+        pob: wd?.pob || "",
+      });
+      if (actors.length >= 8) break;
+    }
+
+    // Top up from Wikidata cast list if Cinemeta only had 4 names
+    for (const wd of wdCastList || []) {
+      if (actors.length >= 8) break;
+      if (seen.has(wd.name)) continue;
+      seen.add(wd.name);
+      actors.push({
+        name: wd.name,
+        tvmazePersonId: null,
+        character: wd.character || "",
+        dob: wd.dob || "",
+        pob: wd.pob || "",
+      });
+    }
   }
 
   return actors;
 }
 
-// ---------------- LIGHTWEIGHT WIKIDATA & WIKIPEDIA HELPERS ----------------
+// ---------------- FAST WIKIDATA & WIKIPEDIA HELPERS ----------------
 
 async function fetchWikidataTitleCore(imdbId) {
   const out = {
@@ -998,98 +1118,164 @@ async function fetchWikidataTitleCore(imdbId) {
     budget: 0,
     boxOffice: 0,
     locations: [],
+    narrativeLocations: [],
     basedOn: "",
     basedOnAuthor: "",
     seriesName: "",
-    director: "",
-    composer: "",
-    cinematographer: "",
+    directors: [],
+    writers: [],
+    composers: [],
+    cinematographers: [],
+    prodCompanies: [],
     theme: "",
     soundtrack: "",
     enwikiTitle: "",
   };
 
   try {
-    const sparql = `SELECT ?startDate ?pubDate ?budget ?boxOffice ?locLabel ?basedOnLabel ?authorLabel ?seriesLabel ?dirLabel ?compLabel ?cinLabel ?themeLabel ?stLabel ?article WHERE {
+    // Single-row aggregated query prevents Cartesian truncation on multi-valued films
+    const sparql = `SELECT
+      (SAMPLE(?startDate) AS ?sDate)
+      (SAMPLE(?pubDate) AS ?pDate)
+      (SAMPLE(?budget) AS ?bud)
+      (SAMPLE(?boxOffice) AS ?bo)
+      (SAMPLE(?article) AS ?wiki)
+      (GROUP_CONCAT(DISTINCT ?locLabel; separator="|") AS ?locs)
+      (GROUP_CONCAT(DISTINCT ?setLocLabel; separator="|") AS ?setLocs)
+      (GROUP_CONCAT(DISTINCT ?basedOnLabel; separator="|") AS ?basedOns)
+      (GROUP_CONCAT(DISTINCT ?authorLabel; separator="|") AS ?authors)
+      (GROUP_CONCAT(DISTINCT ?seriesLabel; separator="|") AS ?seriesList)
+      (GROUP_CONCAT(DISTINCT ?dirLabel; separator="|") AS ?dirs)
+      (GROUP_CONCAT(DISTINCT ?writerLabel; separator="|") AS ?writers)
+      (GROUP_CONCAT(DISTINCT ?compLabel; separator="|") AS ?comps)
+      (GROUP_CONCAT(DISTINCT ?cinLabel; separator="|") AS ?cins)
+      (GROUP_CONCAT(DISTINCT ?prodCoLabel; separator="|") AS ?prodCos)
+      (GROUP_CONCAT(DISTINCT ?themeLabel; separator="|") AS ?themes)
+      (GROUP_CONCAT(DISTINCT ?stLabel; separator="|") AS ?sts)
+    WHERE {
       ?item wdt:P345 "${imdbId}".
       OPTIONAL { ?item wdt:P580 ?startDate. }
       OPTIONAL { ?item wdt:P577 ?pubDate. }
       OPTIONAL { ?item wdt:P2130 ?budget. }
       OPTIONAL { ?item wdt:P2142 ?boxOffice. }
-      OPTIONAL { ?item wdt:P915 ?loc. }
-      OPTIONAL { ?item wdt:P144 ?basedOn. OPTIONAL { ?basedOn wdt:P50 ?author. } }
-      OPTIONAL { ?item wdt:P179 ?series. }
-      OPTIONAL { ?item wdt:P57 ?dir. }
-      OPTIONAL { ?item wdt:P86 ?comp. }
-      OPTIONAL { ?item wdt:P344 ?cin. }
-      OPTIONAL { ?item wdt:P942 ?theme. }
-      OPTIONAL { ?item wdt:P406 ?st. }
+      OPTIONAL { ?item wdt:P915 ?loc. ?loc rdfs:label ?locLabel. FILTER(LANG(?locLabel) = "en") }
+      OPTIONAL { ?item wdt:P840 ?setLoc. ?setLoc rdfs:label ?setLocLabel. FILTER(LANG(?setLocLabel) = "en") }
+      OPTIONAL {
+        ?item wdt:P144 ?basedOn.
+        ?basedOn rdfs:label ?basedOnLabel. FILTER(LANG(?basedOnLabel) = "en")
+        OPTIONAL { ?basedOn wdt:P50 ?author. ?author rdfs:label ?authorLabel. FILTER(LANG(?authorLabel) = "en") }
+      }
+      OPTIONAL { ?item wdt:P179 ?series. ?series rdfs:label ?seriesLabel. FILTER(LANG(?seriesLabel) = "en") }
+      OPTIONAL { ?item wdt:P57 ?dir. ?dir rdfs:label ?dirLabel. FILTER(LANG(?dirLabel) = "en") }
+      OPTIONAL { ?item wdt:P58 ?writer. ?writer rdfs:label ?writerLabel. FILTER(LANG(?writerLabel) = "en") }
+      OPTIONAL { ?item wdt:P86 ?comp. ?comp rdfs:label ?compLabel. FILTER(LANG(?compLabel) = "en") }
+      OPTIONAL { ?item wdt:P344 ?cin. ?cin rdfs:label ?cinLabel. FILTER(LANG(?cinLabel) = "en") }
+      OPTIONAL { ?item wdt:P272 ?prodCo. ?prodCo rdfs:label ?prodCoLabel. FILTER(LANG(?prodCoLabel) = "en") }
+      OPTIONAL { ?item wdt:P942 ?theme. ?theme rdfs:label ?themeLabel. FILTER(LANG(?themeLabel) = "en") }
+      OPTIONAL { ?item wdt:P406 ?st. ?st rdfs:label ?stLabel. FILTER(LANG(?stLabel) = "en") }
       OPTIONAL { ?article schema:about ?item; schema:isPartOf <https://en.wikipedia.org/>. }
-      SERVICE wikibase:label { bd:serviceParam wikibase:language "en". }
-    } LIMIT 12`;
+    }`;
 
     const res = await fetch(
       `https://query.wikidata.org/sparql?format=json&query=${encodeURIComponent(sparql)}`,
       {
         headers: {
           Accept: "application/sparql-results+json",
-          "User-Agent": "DetailSubsWorker/2.0 (Stremio Addon)",
+          "User-Agent": "DetailSubsWorker/2.1 (Stremio Addon)",
         },
-        signal: AbortSignal.timeout(3500),
+        signal: AbortSignal.timeout(4000),
       }
     );
     if (!res.ok) return out;
     const data = await res.json();
-    const rows = data.results?.bindings || [];
+    const r = data.results?.bindings?.[0];
+    if (!r) return out;
 
-    const cleanVal = (obj) => {
-      const v = obj?.value || "";
-      return v && !/^Q\d+$/.test(v) ? v : "";
-    };
+    const splitPipe = (field) =>
+      (field?.value || "")
+        .split("|")
+        .map((s) => s.trim())
+        .filter((s) => s && !/^Q\d+$/.test(s));
 
-    for (const r of rows) {
-      if (!out.startDate && r.startDate?.value) out.startDate = r.startDate.value;
-      if (!out.startDate && r.pubDate?.value) out.startDate = r.pubDate.value;
-      if (!out.budget && r.budget?.value) out.budget = Number(r.budget.value) || 0;
-      if (!out.boxOffice && r.boxOffice?.value) out.boxOffice = Number(r.boxOffice.value) || 0;
+    out.startDate = r.sDate?.value || r.pDate?.value || "";
+    out.budget = Number(r.bud?.value) || 0;
+    out.boxOffice = Number(r.bo?.value) || 0;
+    out.locations = splitPipe(r.locs);
+    out.narrativeLocations = splitPipe(r.setLocs);
+    out.basedOn = splitPipe(r.basedOns)[0] || "";
+    out.basedOnAuthor = splitPipe(r.authors)[0] || "";
+    out.seriesName = splitPipe(r.seriesList)[0] || "";
+    out.directors = splitPipe(r.dirs);
+    out.writers = splitPipe(r.writers);
+    out.composers = splitPipe(r.comps);
+    out.cinematographers = splitPipe(r.cins);
+    out.prodCompanies = splitPipe(r.prodCos);
+    out.theme = splitPipe(r.themes)[0] || "";
+    out.soundtrack = splitPipe(r.sts)[0] || "";
 
-      const loc = cleanVal(r.locLabel);
-      if (loc && !out.locations.includes(loc)) out.locations.push(loc);
-
-      if (!out.basedOn) out.basedOn = cleanVal(r.basedOnLabel);
-      if (!out.basedOnAuthor) out.basedOnAuthor = cleanVal(r.authorLabel);
-      if (!out.seriesName) out.seriesName = cleanVal(r.seriesLabel);
-      if (!out.director) out.director = cleanVal(r.dirLabel);
-      if (!out.composer) out.composer = cleanVal(r.compLabel);
-      if (!out.cinematographer) out.cinematographer = cleanVal(r.cinLabel);
-      if (!out.theme) out.theme = cleanVal(r.themeLabel);
-      if (!out.soundtrack) out.soundtrack = cleanVal(r.stLabel);
-
-      if (!out.enwikiTitle && r.article?.value) {
-        const slug = r.article.value.split("/wiki/")[1];
-        if (slug) out.enwikiTitle = decodeURIComponent(slug).replace(/_/g, " ");
-      }
+    if (r.wiki?.value) {
+      const slug = r.wiki.value.split("/wiki/")[1];
+      if (slug) out.enwikiTitle = decodeURIComponent(slug).replace(/_/g, " ");
     }
   } catch {}
 
   return out;
 }
 
-async function fetchWikidataOscars(imdbId) {
-  const out = { oscarWins: 0, oscarNoms: 0, otherAwards: [] };
+async function fetchWikidataCastAndRoles(imdbId) {
+  const list = [];
   try {
-    const sparql = `SELECT ?awardLabel ?nomLabel WHERE {
-      ?item wdt:P345 "${imdbId}".
-      { ?item wdt:P166 ?award. } UNION { ?item wdt:P1411 ?nom. }
-      SERVICE wikibase:label { bd:serviceParam wikibase:language "en". }
-    } LIMIT 50`;
+    const sparql = `SELECT ?actorName (SAMPLE(?charName) AS ?role) (SAMPLE(?dob) AS ?birth) (SAMPLE(?pobName) AS ?pob) WHERE {
+      ?item wdt:P345 "${imdbId}";
+            p:P161 ?stmt.
+      ?stmt ps:P161 ?actor.
+      ?actor rdfs:label ?actorName. FILTER(LANG(?actorName) = "en")
+      OPTIONAL { ?stmt pq:P453 ?char. ?char rdfs:label ?charName. FILTER(LANG(?charName) = "en") }
+      OPTIONAL { ?actor wdt:P569 ?dob. }
+      OPTIONAL { ?actor wdt:P19 ?pobItem. ?pobItem rdfs:label ?pobName. FILTER(LANG(?pobName) = "en") }
+    } GROUP BY ?actorName LIMIT 14`;
 
     const res = await fetch(
       `https://query.wikidata.org/sparql?format=json&query=${encodeURIComponent(sparql)}`,
       {
         headers: {
           Accept: "application/sparql-results+json",
-          "User-Agent": "DetailSubsWorker/2.0 (Stremio Addon)",
+          "User-Agent": "DetailSubsWorker/2.1 (Stremio Addon)",
+        },
+        signal: AbortSignal.timeout(3500),
+      }
+    );
+    if (!res.ok) return list;
+    const data = await res.json();
+    for (const r of data.results?.bindings || []) {
+      const name = r.actorName?.value;
+      if (!name) continue;
+      list.push({
+        name,
+        character: r.role?.value || "",
+        dob: r.birth?.value || "",
+        pob: r.pob?.value || "",
+      });
+    }
+  } catch {}
+  return list;
+}
+
+async function fetchWikidataAwards(imdbId) {
+  const out = { oscarWins: 0, oscarNoms: 0, otherAwards: [] };
+  try {
+    const sparql = `SELECT ?awardLabel ?nomLabel WHERE {
+      ?item wdt:P345 "${imdbId}".
+      { ?item wdt:P166 ?award. } UNION { ?item wdt:P1411 ?nom. }
+      SERVICE wikibase:label { bd:serviceParam wikibase:language "en". }
+    } LIMIT 60`;
+
+    const res = await fetch(
+      `https://query.wikidata.org/sparql?format=json&query=${encodeURIComponent(sparql)}`,
+      {
+        headers: {
+          Accept: "application/sparql-results+json",
+          "User-Agent": "DetailSubsWorker/2.1 (Stremio Addon)",
         },
         signal: AbortSignal.timeout(3000),
       }
@@ -1121,36 +1307,45 @@ async function fetchWikidataOscars(imdbId) {
   return out;
 }
 
-async function fetchPeopleWorksBatch(names) {
+async function fetchPeopleFamousWorksBatch(names) {
   const map = new Map();
-  const uniqueNames = Array.from(new Set(names.filter(Boolean)));
+  const uniqueNames = Array.from(new Set(names.filter(Boolean))).slice(0, 12);
   if (uniqueNames.length === 0) return map;
 
   try {
     const values = uniqueNames.map((n) => `"${n.replace(/["\\]/g, "")}"@en`).join(" ");
-    const sparql = `SELECT ?name ?workLabel WHERE {
+    // Queries actual movies (Q11424) & TV series (Q5398426) ranked by Wikipedia sitelink popularity
+    const sparql = `SELECT ?name ?workTitle ?sl WHERE {
       VALUES ?name { ${values} }
+      VALUES ?wType { wd:Q11424 wd:Q5398426 }
       ?person rdfs:label ?name;
-              wdt:P31 wd:Q5;
-              wdt:P800 ?work.
-      SERVICE wikibase:label { bd:serviceParam wikibase:language "en". }
-    } LIMIT 60`;
+              wdt:P31 wd:Q5.
+      { ?work wdt:P161 ?person. }
+      UNION { ?work wdt:P57 ?person. }
+      UNION { ?work wdt:P86 ?person. }
+      UNION { ?work wdt:P344 ?person. }
+      UNION { ?work wdt:P58 ?person. }
+      ?work wdt:P31 ?wType;
+            wikibase:sitelinks ?sl;
+            rdfs:label ?workTitle.
+      FILTER(LANG(?workTitle) = "en" && ?sl >= 18)
+    } ORDER BY DESC(?sl) LIMIT 120`;
 
     const res = await fetch(
       `https://query.wikidata.org/sparql?format=json&query=${encodeURIComponent(sparql)}`,
       {
         headers: {
           Accept: "application/sparql-results+json",
-          "User-Agent": "DetailSubsWorker/2.0 (Stremio Addon)",
+          "User-Agent": "DetailSubsWorker/2.1 (Stremio Addon)",
         },
-        signal: AbortSignal.timeout(3500),
+        signal: AbortSignal.timeout(4000),
       }
     );
     if (!res.ok) return map;
     const data = await res.json();
     for (const r of data.results?.bindings || []) {
       const person = r.name?.value;
-      const work = r.workLabel?.value;
+      const work = r.workTitle?.value;
       if (!person || !work || /^Q\d+$/.test(work)) continue;
       const k = person.toLowerCase();
       if (!map.has(k)) map.set(k, []);
@@ -1162,7 +1357,7 @@ async function fetchPeopleWorksBatch(names) {
   return map;
 }
 
-async function fetchWikipediaProductionTrivia(knownTitle, fallbackTitle, yearStr, type) {
+async function fetchWikipediaRichTrivia(knownTitle, fallbackTitle, yearStr, type) {
   try {
     let pageTitle = knownTitle;
     if (!pageTitle && fallbackTitle) {
@@ -1175,52 +1370,80 @@ async function fetchWikipediaProductionTrivia(knownTitle, fallbackTitle, yearStr
     }
     if (!pageTitle) return [];
 
-    // 1. Get section list
-    const secUrl = `https://en.wikipedia.org/w/api.php?action=parse&page=${encodeURIComponent(
-      pageTitle
-    )}&prop=sections&format=json`;
-    const secData = await fetchJson(secUrl);
+    // 1. Fetch section list + intro extract in parallel
+    const [secData, introData] = await Promise.all([
+      fetchJson(
+        `https://en.wikipedia.org/w/api.php?action=parse&page=${encodeURIComponent(
+          pageTitle
+        )}&prop=sections&format=json`
+      ),
+      fetchJson(
+        `https://en.wikipedia.org/w/api.php?action=query&titles=${encodeURIComponent(
+          pageTitle
+        )}&prop=extracts&exintro=1&explaintext=1&format=json`
+      ),
+    ]);
+
     const sections = secData?.parse?.sections || [];
+    const targetSections = sections
+      .filter(
+        (s) =>
+          s.toclevel <= 2 &&
+          /production|development|casting|filming|writing|music|soundtrack|visual effects|animation|themes|accolades|awards|background/i.test(
+            s.line
+          )
+      )
+      .slice(0, 4);
 
-    const prodSection =
-      sections.find((s) => /^production$/i.test(s.line)) ||
-      sections.find((s) => /filming|development|production/i.test(s.line));
-    if (!prodSection?.index) return [];
+    const sectionHtmls = await Promise.all(
+      targetSections.map((sec) =>
+        fetchJson(
+          `https://en.wikipedia.org/w/api.php?action=parse&page=${encodeURIComponent(
+            pageTitle
+          )}&section=${sec.index}&prop=text&format=json`
+        ).then((d) => d?.parse?.text?.["*"] || "")
+      )
+    );
 
-    // 2. Fetch just that single Production section HTML
-    const textUrl = `https://en.wikipedia.org/w/api.php?action=parse&page=${encodeURIComponent(
-      pageTitle
-    )}&section=${prodSection.index}&prop=text&format=json`;
-    const textData = await fetchJson(textUrl);
-    const rawHtml = textData?.parse?.text?.["*"] || "";
-    if (!rawHtml) return [];
+    const pagesObj = introData?.query?.pages || {};
+    const firstPage = Object.values(pagesObj)[0];
+    const introText = firstPage?.extract || "";
 
-    // Strip citations [1], style/script blocks, and HTML tags
-    const plain = rawHtml
-      .replace(/<sup[^>]*>[\s\S]*?<\/sup>/gi, "")
-      .replace(/<style[^>]*>[\s\S]*?<\/style>/gi, "")
-      .replace(/<[^>]+>/g, " ")
-      .replace(/&quot;/g, '"')
-      .replace(/&#39;|&apos;/g, "'")
-      .replace(/&amp;/g, "&")
-      .replace(/&ndash;|&mdash;/g, "–")
-      .replace(/\s+/g, " ")
-      .trim();
+    const stripHtml = (html) =>
+      html
+        .replace(/<sup[^>]*>[\s\S]*?<\/sup>/gi, "")
+        .replace(/<style[^>]*>[\s\S]*?<\/style>/gi, "")
+        .replace(/<table[^>]*>[\s\S]*?<\/table>/gi, "")
+        .replace(/<[^>]+>/g, " ")
+        .replace(/&quot;/g, '"')
+        .replace(/&#39;|&apos;/g, "'")
+        .replace(/&amp;/g, "&")
+        .replace(/&ndash;|&mdash;/g, "–")
+        .replace(/\s+/g, " ")
+        .trim();
 
-    const sentences = plain.split(/(?<=[.!?])\s+/);
-    const btsRegex = /\b(filmed|shot|shooting|cast|casting|director|directed|effects|cgi|practical|improvised|score|composed|script|screenplay|studio|location|camera|budget|inspired)\b/i;
-    const spoilerRegex = /\b(grossed|review aggregator|rotten tomatoes|metacritic|ending|dies|killed|twist|reveal)\b/i;
+    const combinedCorpus = [introText, ...sectionHtmls.map(stripHtml)].join(" ");
+    const sentences = combinedCorpus.split(/(?<=[.!?])\s+/);
+
+    const btsRegex = /\b(filmed|shot|shooting|cast|casting|director|directed|effects|cgi|practical|improvised|score|composed|script|screenplay|studio|location|camera|budget|inspired|premiere|award|oscar|emmy|golden globe|nominated|won|developed|voice|animated)\b/i;
+    const spoilerRegex = /\b(dies|killed|murdered|twist|ending|betrays|secretly|reveals that)\b/i;
 
     const picked = [];
+    const seenStarts = new Set();
+
     for (const s of sentences) {
       const clean = s.trim();
-      if (clean.length < 55 || clean.length > 155) continue;
+      if (clean.length < 48 || clean.length > 180) continue;
       if (!btsRegex.test(clean) || spoilerRegex.test(clean)) continue;
-      if (/^(however|meanwhile|in addition|furthermore|according to|on the other hand),/i.test(clean)) {
+      if (/^(however|meanwhile|in addition|furthermore|according to|on the other hand|it also|she also|he also),?/i.test(clean)) {
         continue;
       }
+      const prefix = clean.slice(0, 28).toLowerCase();
+      if (seenStarts.has(prefix)) continue;
+      seenStarts.add(prefix);
+
       picked.push(`🎬 ${clean}`);
-      if (picked.length >= 4) break;
+      if (picked.length >= 10) break;
     }
 
     return picked;
@@ -1232,8 +1455,8 @@ async function fetchWikipediaProductionTrivia(knownTitle, fallbackTitle, yearStr
 async function fetchJson(url) {
   try {
     const res = await fetch(url, {
-      headers: { "User-Agent": "DetailSubsWorker/2.0 (Stremio Addon)" },
-      signal: AbortSignal.timeout(4000),
+      headers: { "User-Agent": "DetailSubsWorker/2.1 (Stremio Addon)" },
+      signal: AbortSignal.timeout(4500),
     });
     if (!res.ok) return null;
     return await res.json();
@@ -1361,9 +1584,7 @@ function getConfigHtml(origin) {
     font-weight: 800;
     cursor: pointer;
     margin-top: 10px;
-    transition: transform 0.1s ease;
   }
-  .btn:active { transform: scale(0.99); }
   .btn-primary {
     background: var(--gold);
     color: #071026;
@@ -1384,14 +1605,23 @@ function getConfigHtml(origin) {
     <img src="${ADDON_LOGO_URL}" alt="DetailSubs Logo" onerror="this.style.display='none'" />
     <div>
       <h1>Detail<span>Subs</span></h1>
-      <div class="sub">Smart Character Triggers • Oscars & ROI • BTS Trivia</div>
+      <div class="sub">Rich Cast & Crew Trivia • Oscars & ROI • Wikipedia BTS</div>
     </div>
   </div>
   <div class="slider-bar"></div>
 
-  <label class="field">Addon Name
-    <input type="text" id="name" value="DetailSubs" placeholder="DetailSubs" />
-  </label>
+  <div class="row">
+    <label class="field">Addon Name
+      <input type="text" id="name" value="DetailSubs" placeholder="DetailSubs" />
+    </label>
+    <label class="field">Trivia Density
+      <select id="density">
+        <option value="rich" selected>Rich (More Facts & Trivia)</option>
+        <option value="balanced">Balanced</option>
+        <option value="light">Light</option>
+      </select>
+    </label>
+  </div>
 
   <div class="row">
     <label class="field">Wyzie Key (Optional)
@@ -1441,8 +1671,8 @@ function getConfigHtml(origin) {
 
   <div class="preview">
     👤 Ilsa Lund, played by Ingrid Bergman (Notorious, Spellbound)<br/>
-    💰 Budget $160M · Box office $836.8M (5.2×)<br/>
-    🏆 Won 4 of 8 Oscar nominations
+    🎥 Directed by Christopher Nolan (Interstellar, The Dark Knight)<br/>
+    💰 Budget $160M · Box office $836.8M (5.2×)
   </div>
 
   <div class="section">Opening & Ending Cards</div>
@@ -1453,12 +1683,12 @@ function getConfigHtml(origin) {
   <label class="chk"><input type="checkbox" id="incSoundtrack" checked /> End-Credits Soundtrack, Theme & Score</label>
   <label class="chk"><input type="checkbox" id="incRemaining" checked /> Remaining Seasons & Episodes (at episode end)</label>
 
-  <div class="section bts">Smart Gap Trivia & Cast Triggers (35s+ Spaced)</div>
-  <label class="chk"><input type="checkbox" id="incCharMention" checked /> First-Mention Character & Actor Trivia (with known projects)</label>
-  <label class="chk"><input type="checkbox" id="incCrew" checked /> Director, Composer & Cinematographer Credits</label>
-  <label class="chk"><input type="checkbox" id="incFacts" checked /> Budget, Box Office ROI, Source Book & Filming Locations</label>
+  <div class="section bts">Cast, Crew & Film Trivia (Zero Collision)</div>
+  <label class="chk"><input type="checkbox" id="incCharMention" checked /> Top 8 Cast & First-Mention Character Trivia (with famous projects)</label>
+  <label class="chk"><input type="checkbox" id="incCrew" checked /> Director, Writer, Composer & Cinematographer Credits</label>
+  <label class="chk"><input type="checkbox" id="incFacts" checked /> Budget/ROI, Filming & Story Locations, Source Book & Cast Bios</label>
   <label class="chk"><input type="checkbox" id="incAwards" checked /> Oscar Wins / Nominations & Critic Scores</label>
-  <label class="chk"><input type="checkbox" id="incWikiTrivia" checked /> Wikipedia Behind-the-Scenes Production Trivia</label>
+  <label class="chk"><input type="checkbox" id="incWikiTrivia" checked /> Wikipedia Behind-the-Scenes Trivia (Production, Casting, Filming)</label>
   <label class="chk"><input type="checkbox" id="incSongs" checked /> Highlight Music Cues (🎵 at timestamp)</label>
 
   <div class="section exc">Exclude / Clean</div>
@@ -1475,6 +1705,7 @@ function getConfigHtml(origin) {
   function buildUrl(protocol) {
     var cfg = {
       name: document.getElementById("name").value.trim() || "DetailSubs",
+      density: document.getElementById("density").value,
       wyzieKey: document.getElementById("wyzieKey").value.trim(),
       subdlKey: document.getElementById("subdlKey").value.trim(),
       omdbKey: document.getElementById("omdbKey").value.trim(),
