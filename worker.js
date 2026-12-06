@@ -36,9 +36,9 @@ export default {
     if (route === "manifest.json") {
       const manifest = {
         id: "community.detailsubs." + simpleHash(cfg.name + cfg.lang + cfg.limit),
-        version: "2.2.0",
+        version: "2.3.0",
         name: cfg.name || "DetailSubs",
-        description: `DetailSubs (${cfg.lang.toUpperCase()}): Top-screen facts, cast & crew trivia, episode guest stars, budget/ROI, Oscars, Wikipedia BTS & remaining episodes.`,
+        description: `DetailSubs (${cfg.lang.toUpperCase()}): Collision-free cast & crew trivia, unique character triggers, budget/ROI, Oscars, Wikipedia BTS & remaining episodes.`,
         logo: ADDON_LOGO_URL,
         resources: ["subtitles"],
         types: ["movie", "series"],
@@ -61,18 +61,18 @@ export default {
       });
     }
 
-    // 5. Subtitle Proxy & WebVTT Top-Overlay Injector Endpoint
+    // 5. Subtitle Proxy & Collision-Free SRT Injector Endpoint
     if (route === "sub" || route === "sub.vtt") {
       const subUrl = url.searchParams.get("u");
       const type = url.searchParams.get("t");
       const rawId = url.searchParams.get("id");
       if (!subUrl) return new Response("Missing url", { status: 400, headers: cors });
 
-      const processedVtt = await processSubtitle(subUrl, type, rawId, cfg, ctx);
-      return new Response(processedVtt, {
+      const processedSrt = await processSubtitle(subUrl, type, rawId, cfg, ctx);
+      return new Response(processedSrt, {
         headers: {
           ...cors,
-          "Content-Type": "text/vtt; charset=utf-8",
+          "Content-Type": "text/plain; charset=utf-8",
           "Cache-Control": "public, max-age=3600",
         },
       });
@@ -93,8 +93,7 @@ function decodeConfig(str) {
     lang: "en",
     sdh: "prioritize",
     limit: 15,
-    position: "top_and_gaps", // top_and_gaps | top_only | gaps_only
-    density: "rich", // rich | balanced | light | off
+    density: "balanced", // rich | balanced | light | off
     incInfo: true,
     incIntroCast: true,
     incCharMention: true,
@@ -246,7 +245,7 @@ async function fetchSubtitles(type, rawId, cfg, origin, configStr) {
   const capped = results.slice(0, Number(cfg.limit) || 15);
 
   return capped.map((sub, idx) => {
-    const proxyUrl = `${origin}/${configStr}/sub.vtt?u=${encodeURIComponent(sub.url)}&t=${type}&id=${encodeURIComponent(rawId)}`;
+    const proxyUrl = `${origin}/${configStr}/sub?u=${encodeURIComponent(sub.url)}&t=${type}&id=${encodeURIComponent(rawId)}`;
     return {
       id: `${sub.source}-${idx + 1}${sub.isSDH ? "-SDH" : ""}`,
       url: proxyUrl,
@@ -260,7 +259,7 @@ async function fetchSubtitles(type, rawId, cfg, origin, configStr) {
 async function fetchSubtitleText(subUrl) {
   try {
     const res = await fetch(subUrl, {
-      headers: { "User-Agent": "Mozilla/5.0 Stremio-DetailSubs/2.2" },
+      headers: { "User-Agent": "Mozilla/5.0 Stremio-DetailSubs/2.3" },
       signal: AbortSignal.timeout(6000),
     });
     if (!res.ok) return "";
@@ -277,7 +276,7 @@ async function fetchSubtitleText(subUrl) {
 // ---------------- CACHED METADATA LOADER ----------------
 
 async function getCachedMetaBundle(type, rawId, cfg, ctx) {
-  const cacheKeyUrl = `https://detailsubs.cache/meta/v4/${type}/${encodeURIComponent(rawId)}?omdb=${cfg.omdbKey ? "1" : "0"}`;
+  const cacheKeyUrl = `https://detailsubs.cache/meta/v5/${type}/${encodeURIComponent(rawId)}?omdb=${cfg.omdbKey ? "1" : "0"}`;
   const cache = caches.default;
 
   try {
@@ -304,7 +303,7 @@ async function getCachedMetaBundle(type, rawId, cfg, ctx) {
   return bundle;
 }
 
-// ---------------- SUBTITLE PROCESSING & TOP-OVERLAY WEBVTT INJECTION ----------------
+// ---------------- SUBTITLE PROCESSING & ZERO-COLLISION SRT INJECTION ----------------
 
 async function processSubtitle(subUrl, type, rawId, cfg, ctx) {
   const [subRes, rawMeta] = await Promise.all([
@@ -313,7 +312,7 @@ async function processSubtitle(subUrl, type, rawId, cfg, ctx) {
   ]);
 
   if (!subRes) {
-    return "WEBVTT\n\n1\n00:00:01.000 --> 00:00:05.000\nSubtitle failed to load.\n";
+    return "1\n00:00:01,000 --> 00:00:05,000\nSubtitle failed to load.\n";
   }
 
   let text = subRes.replace(/^\uFEFF/, "").replace(/\r\n/g, "\n").replace(/^WEBVTT[^\n]*\n+/, "");
@@ -327,15 +326,11 @@ async function processSubtitle(subUrl, type, rawId, cfg, ctx) {
     const timeIdx = lines.findIndex((l) => l.includes("-->"));
     if (timeIdx === -1) continue;
 
-    // Normalize to WebVTT timestamp format (HH:MM:SS.mmm)
     const rawTiming = lines[timeIdx];
-    const [rawStartPart, rawEndPart] = rawTiming.split("-->").map((s) => s.trim());
-    const startSec = timeStrToSec(rawStartPart.split(" ")[0]);
-    const endSec = timeStrToSec(rawEndPart.split(" ")[0]);
+    const [rawStartPart, rawEndPart] = rawTiming.split("-->").map((s) => s.trim().split(" ")[0]);
+    const startSec = timeStrToSec(rawStartPart);
+    const endSec = timeStrToSec(rawEndPart);
     if (endSec <= startSec) continue;
-
-    // Preserve any existing cue alignment settings if present
-    const extraSettings = rawEndPart.split(" ").slice(1).join(" ").trim();
 
     let body = lines.slice(timeIdx + 1).join("\n").trim();
     if (cfg.excAds && adRegex.test(body)) continue;
@@ -350,12 +345,7 @@ async function processSubtitle(subUrl, type, rawId, cfg, ctx) {
     }
 
     if (!body) continue;
-    parsedCues.push({
-      startSec,
-      endSec,
-      settings: extraSettings,
-      body,
-    });
+    parsedCues.push({ startSec, endSec, body });
   }
 
   parsedCues.sort((a, b) => a.startSec - b.startSec);
@@ -363,20 +353,34 @@ async function processSubtitle(subUrl, type, rawId, cfg, ctx) {
   const finalCues = parsedCues.map((c) => ({
     startSec: c.startSec,
     endSec: c.endSec,
-    settings: c.settings,
     body: c.body,
   }));
 
-  // If user chose "Off — Clean Subtitles Only", return cleaned VTT immediately
   if (!rawMeta || cfg.density === "off") {
-    return formatWebVtt(finalCues);
+    return formatSrt(finalCues);
   }
 
-  const posMode = cfg.position || "top_and_gaps";
-  const useTopOverlay = posMode === "top_and_gaps" || posMode === "top_only";
-  const TOP_CUE_SETTINGS = "line:6% position:50% align:center";
+  // Strict collision tracker across the ENTIRE subtitle track (0.35s safety buffer)
+  const occupied = parsedCues.map((c) => ({ start: c.startSec, end: c.endSec }));
 
-  // Build intro & outro cards
+  const canPlace = (start, end, pad = 0.35) => {
+    if (start < 0.35 || end - start < 2.1) return false;
+    for (const iv of occupied) {
+      if (end + pad > iv.start && start - pad < iv.end) return false;
+    }
+    return true;
+  };
+
+  const reserve = (start, end, body) => {
+    occupied.push({ start, end });
+    finalCues.push({
+      startSec: start,
+      endSec: end,
+      body: wrapCardText(body),
+    });
+  };
+
+  // Build Intro Cards
   const introCards = [];
   if (cfg.incInfo && rawMeta.infoCard) introCards.push(rawMeta.infoCard);
   if (cfg.incInfo && rawMeta.episodeInfoCard) introCards.push(rawMeta.episodeInfoCard);
@@ -385,142 +389,80 @@ async function processSubtitle(subUrl, type, rawId, cfg, ctx) {
   if (cfg.incStatus && rawMeta.statusCard) introCards.push(rawMeta.statusCard);
   if (cfg.incRecap && rawMeta.recapCard) introCards.push(rawMeta.recapCard);
 
-  const outroCards = [];
-  if (cfg.incSoundtrack && rawMeta.soundtrackCard) outroCards.push(rawMeta.soundtrackCard);
-  if (cfg.incRemaining && rawMeta.remainingCard) outroCards.push(rawMeta.remainingCard);
-
-  // Separate collision trackers:
-  // - occupiedTop: tracks top-screen cards so two top cards never overlap each other
-  // - occupiedBottom: tracks bottom dialogue cues (used only when placing bottom cards in gaps_only mode)
-  const occupiedTop = [];
-  const occupiedBottom = parsedCues.map((c) => ({ start: c.startSec, end: c.endSec }));
-
-  const isFree = (list, start, end, pad = 0.35) => {
-    if (start < 0.35 || end - start < 2.2) return false;
-    for (const iv of list) {
-      if (end + pad > iv.start && start - pad < iv.end) return false;
-    }
-    return true;
-  };
-
-  const addInfoCard = (start, end, body, atTop) => {
-    if (atTop) {
-      occupiedTop.push({ start, end });
-    } else {
-      occupiedBottom.push({ start, end });
-    }
-    finalCues.push({
-      startSec: start,
-      endSec: end,
-      settings: atTop ? TOP_CUE_SETTINGS : "",
-      body: wrapCardText(body),
-    });
-  };
-
   const firstDialogueSec = parsedCues.length > 0 ? parsedCues[0].startSec : 35;
   const lastCueEndSec =
     parsedCues.length > 0 ? Math.max(...parsedCues.map((c) => c.endSec)) : 30;
 
-  // 1. Place Opening Intro Cards
+  // 1. Place Opening Intro Cards strictly in silent opening / early pauses
   let introEndSec = 0.5;
-  if (introCards.length > 0) {
-    if (useTopOverlay) {
-      // In Top mode, intro cards play smoothly at the top right from 0.6s without worrying about cold-open bottom dialogue!
-      let cursor = 0.6;
-      for (const card of introCards) {
-        const dur = 4.5;
-        if (isFree(occupiedTop, cursor, cursor + dur, 0.35)) {
-          addInfoCard(cursor, cursor + dur, card, true);
+  const queuedIntro = [...introCards];
+  if (queuedIntro.length > 0 && firstDialogueSec >= 3.2) {
+    const availablePre = firstDialogueSec - 0.75;
+    const maxPreFit = Math.floor(availablePre / 2.8);
+    if (maxPreFit > 0) {
+      const count = Math.min(queuedIntro.length, maxPreFit);
+      const step = Math.min(4.6, availablePre / count);
+      const dur = Math.max(2.4, step - 0.25);
+      let cursor = 0.45;
+      for (let i = 0; i < count; i++) {
+        if (canPlace(cursor, cursor + dur, 0.35)) {
+          reserve(cursor, cursor + dur, queuedIntro.shift());
           introEndSec = cursor + dur;
         }
-        cursor += dur + 0.4;
+        cursor += step;
       }
-    } else {
-      // Gaps-only bottom mode: fit before first dialogue, then spill into early silent pauses
-      const queuedIntro = [...introCards];
-      if (firstDialogueSec >= 3.2) {
-        const availablePre = firstDialogueSec - 0.7;
-        const maxPreFit = Math.floor(availablePre / 2.8);
-        if (maxPreFit > 0) {
-          const count = Math.min(queuedIntro.length, maxPreFit);
-          const step = Math.min(4.6, availablePre / count);
-          const dur = Math.max(2.4, step - 0.25);
-          let cursor = 0.45;
-          for (let i = 0; i < count; i++) {
-            if (isFree(occupiedBottom, cursor, cursor + dur, 0.35)) {
-              addInfoCard(cursor, cursor + dur, queuedIntro.shift(), false);
-              introEndSec = cursor + dur;
-            }
-            cursor += step;
-          }
-        }
+    }
+  }
+
+  // Build sorted list of all silent pauses between dialogue lines (>= 2.8s)
+  const buildSilentGaps = () => {
+    const sorted = [...occupied].sort((a, b) => a.start - b.start);
+    const gaps = [];
+    for (let i = 0; i < sorted.length - 1; i++) {
+      const gapStart = sorted[i].end;
+      const gapEnd = sorted[i + 1].start;
+      if (gapEnd - gapStart >= 2.8) {
+        gaps.push({ gapStart, gapEnd, duration: gapEnd - gapStart });
       }
-      if (queuedIntro.length > 0) {
-        for (let i = 0; i < parsedCues.length - 1 && queuedIntro.length > 0; i++) {
-          const gapStart = parsedCues[i].endSec;
-          const gapEnd = parsedCues[i + 1].startSec;
-          if (gapEnd - gapStart < 3.2) continue;
-          let cursor = gapStart + 0.35;
-          while (queuedIntro.length > 0 && gapEnd - 0.35 - cursor >= 2.4) {
-            const dur = Math.min(4.4, gapEnd - 0.35 - cursor);
-            if (isFree(occupiedBottom, cursor, cursor + dur, 0.35)) {
-              addInfoCard(cursor, cursor + dur, queuedIntro.shift(), false);
-              introEndSec = cursor + dur;
-              cursor += dur + 0.3;
-            } else {
-              cursor += 0.4;
-            }
-          }
+    }
+    return gaps;
+  };
+
+  if (queuedIntro.length > 0) {
+    const earlyGaps = buildSilentGaps();
+    for (const gap of earlyGaps) {
+      if (queuedIntro.length === 0) break;
+      let cursor = gap.gapStart + 0.38;
+      const limitEnd = gap.gapEnd - 0.38;
+      while (queuedIntro.length > 0 && limitEnd - cursor >= 2.3) {
+        const dur = Math.min(4.4, limitEnd - cursor);
+        if (canPlace(cursor, cursor + dur, 0.35)) {
+          reserve(cursor, cursor + dur, queuedIntro.shift());
+          introEndSec = cursor + dur;
+          cursor += dur + 0.3;
+        } else {
+          cursor += 0.4;
         }
       }
     }
   }
 
-  // Collect silent pauses between bottom dialogue cues
-  const rawGaps = [];
-  for (let i = 0; i < parsedCues.length - 1; i++) {
-    const gapStart = parsedCues[i].endSec;
-    const gapEnd = parsedCues[i + 1].startSec;
-    if (gapEnd - gapStart >= 2.8) {
-      rawGaps.push({ gapStart, gapEnd, duration: gapEnd - gapStart });
-    }
-  }
-
-  // 2. Build Interleaved Pool of All Trivia, Cast, Crew, Guest Stars & Wikipedia BTS Cards
-  const castQueue = cfg.incCharMention
-    ? (rawMeta.characters || []).map((c) => c.card)
-    : [];
-  const crewQueue = cfg.incCrew && Array.isArray(rawMeta.crewCards) ? [...rawMeta.crewCards] : [];
-  const filmFactQueue = [];
-  if (cfg.incFacts && Array.isArray(rawMeta.guestCards)) filmFactQueue.push(...rawMeta.guestCards);
-  if (cfg.incAwards && rawMeta.awardsCard) filmFactQueue.push(rawMeta.awardsCard);
-  if (cfg.incFacts && rawMeta.financeCard) filmFactQueue.push(rawMeta.financeCard);
-  if (cfg.incFacts && rawMeta.detailsFactCard) filmFactQueue.push(rawMeta.detailsFactCard);
-  if (cfg.incFacts && rawMeta.studioFactCard) filmFactQueue.push(rawMeta.studioFactCard);
-  if (cfg.incFacts && Array.isArray(rawMeta.actorTriviaCards)) {
-    filmFactQueue.push(...rawMeta.actorTriviaCards);
-  }
-  const wikiQueue =
-    cfg.incWikiTrivia && Array.isArray(rawMeta.wikiTriviaCards)
-      ? [...rawMeta.wikiTriviaCards]
-      : [];
-
-  // Density scaling
-  const density = cfg.density || "rich";
+  // 2. Density & Spacing Control
+  const density = cfg.density || "balanced";
   const totalMinutes = Math.max(15, lastCueEndSec / 60);
   const maxMidCards =
     density === "light"
-      ? Math.min(10, Math.max(5, Math.floor(totalMinutes / 7)))
+      ? Math.min(8, Math.max(4, Math.floor(totalMinutes / 8)))
       : density === "balanced"
-      ? Math.min(18, Math.max(9, Math.floor(totalMinutes / 4)))
-      : Math.min(30, Math.max(14, Math.floor(totalMinutes / 2.2))); // "rich"
+      ? Math.min(14, Math.max(7, Math.floor(totalMinutes / 4.2)))
+      : Math.min(22, Math.max(10, Math.floor(totalMinutes / 2.6))); // "rich"
 
-  const minCooldownSec = density === "light" ? 30 : density === "balanced" ? 20 : 14;
+  const minCooldownSec = density === "light" ? 32 : density === "balanced" ? 22 : 15;
   const placedMidStarts = [];
   let midPlacedCount = 0;
 
   const isWellSpaced = (candidateStart) => {
-    if (candidateStart < introEndSec + 5) return false;
+    if (candidateStart < introEndSec + 4) return false;
     if (candidateStart > lastCueEndSec - 8) return false;
     for (const t of placedMidStarts) {
       if (Math.abs(candidateStart - t) < minCooldownSec) return false;
@@ -528,63 +470,110 @@ async function processSubtitle(subUrl, type, rawId, cfg, ctx) {
     return true;
   };
 
-  // 2A. First-Mention Character Trivia (triggered right when character's name is spoken!)
-  const unmentionedCastCards = [];
+  // Global deduplication sets: each actor and each card can ONLY appear ONCE per episode/movie!
+  const shownActors = new Set();
+  const shownCards = new Set();
+
+  // 2A. First-Mention Character Cards (strictly 1 card per actor, placed in nearest silent pause)
+  const unmentionedCast = [];
   if (cfg.incCharMention && Array.isArray(rawMeta.characters) && parsedCues.length > 0) {
     for (const charObj of rawMeta.characters) {
+      const actorKey = (charObj.actor || "").toLowerCase().trim();
+      if (!actorKey || shownActors.has(actorKey)) continue;
+
       if (midPlacedCount >= maxMidCards) {
-        unmentionedCastCards.push(charObj.card);
+        unmentionedCast.push(charObj);
         continue;
       }
 
       const mentionSec = findFirstCharacterMention(parsedCues, charObj.tokens);
       if (mentionSec !== null) {
-        if (useTopOverlay) {
-          // Place directly at the TOP 0.6s after the character is named—even while dialogue continues at the bottom!
-          const s = mentionSec + 0.6;
-          const e = s + 6.0;
-          if (isWellSpaced(s) && isFree(occupiedTop, s, e, 0.35)) {
-            addInfoCard(s, e, charObj.card, true);
+        const gaps = buildSilentGaps();
+        const targetGap = gaps.find(
+          (g) =>
+            g.gapStart >= mentionSec - 0.5 &&
+            g.gapStart <= mentionSec + 65 &&
+            g.duration >= 2.85 &&
+            isWellSpaced(g.gapStart + 0.38)
+        );
+
+        if (targetGap) {
+          const s = targetGap.gapStart + 0.38;
+          const e = Math.min(targetGap.gapEnd - 0.35, s + 6.0);
+          if (canPlace(s, e, 0.35)) {
+            reserve(s, e, charObj.card);
+            shownActors.add(actorKey);
+            shownCards.add(charObj.card);
             placedMidStarts.push(s);
             midPlacedCount++;
             continue;
           }
-        } else {
-          // Gaps-only mode: place in next silent gap
-          const targetGap = rawGaps.find(
-            (g) =>
-              g.gapStart >= mentionSec - 0.5 &&
-              g.gapStart <= mentionSec + 75 &&
-              g.duration >= 2.9 &&
-              isWellSpaced(g.gapStart + 0.38)
-          );
-          if (targetGap) {
-            const s = targetGap.gapStart + 0.38;
-            const e = Math.min(targetGap.gapEnd - 0.35, s + 6.0);
-            if (isFree(occupiedBottom, s, e, 0.35)) {
-              addInfoCard(s, e, charObj.card, false);
-              placedMidStarts.push(s);
-              midPlacedCount++;
-              continue;
-            }
-          }
         }
       }
-      unmentionedCastCards.push(charObj.card);
+      unmentionedCast.push(charObj);
     }
   }
 
-  // 2B. Round-Robin Interleave Remaining Trivia, BTS, Crew & Unmentioned Cast
+  // 2B. Build Interleaved Pool of Remaining Unique Cast, Crew, Film Facts & Wikipedia BTS
+  const uniqueCastQueue = [];
+  if (cfg.incCharMention) {
+    for (const u of unmentionedCast) {
+      const actorKey = (u.actor || "").toLowerCase().trim();
+      if (!actorKey || shownActors.has(actorKey) || shownCards.has(u.card)) continue;
+      shownActors.add(actorKey);
+      shownCards.add(u.card);
+      uniqueCastQueue.push(u.card);
+    }
+  }
+
+  const crewQueue = [];
+  if (cfg.incCrew && Array.isArray(rawMeta.crewCards)) {
+    for (const c of rawMeta.crewCards) {
+      if (c && !shownCards.has(c)) {
+        shownCards.add(c);
+        crewQueue.push(c);
+      }
+    }
+  }
+
+  const filmFactQueue = [];
+  const pushUniqueFact = (card) => {
+    if (card && !shownCards.has(card)) {
+      shownCards.add(card);
+      filmFactQueue.push(card);
+    }
+  };
+  if (cfg.incFacts && Array.isArray(rawMeta.guestCards)) {
+    rawMeta.guestCards.forEach(pushUniqueFact);
+  }
+  if (cfg.incAwards) pushUniqueFact(rawMeta.awardsCard);
+  if (cfg.incFacts) {
+    pushUniqueFact(rawMeta.financeCard);
+    pushUniqueFact(rawMeta.detailsFactCard);
+    pushUniqueFact(rawMeta.studioFactCard);
+  }
+
+  const wikiQueue = [];
+  if (cfg.incWikiTrivia && Array.isArray(rawMeta.wikiTriviaCards)) {
+    for (const w of rawMeta.wikiTriviaCards) {
+      if (w && !shownCards.has(w)) {
+        shownCards.add(w);
+        wikiQueue.push(w);
+      }
+    }
+  }
+
+  // Round-robin interleave so every category is represented evenly
   const midPool = [];
   while (
     filmFactQueue.length > 0 ||
+    uniqueCastQueue.length > 0 ||
     wikiQueue.length > 0 ||
-    unmentionedCastCards.length > 0 ||
     crewQueue.length > 0
   ) {
     if (filmFactQueue.length > 0) midPool.push(filmFactQueue.shift());
+    if (uniqueCastQueue.length > 0) midPool.push(uniqueCastQueue.shift());
     if (wikiQueue.length > 0) midPool.push(wikiQueue.shift());
-    if (unmentionedCastCards.length > 0) midPool.push(unmentionedCastCards.shift());
     if (crewQueue.length > 0) midPool.push(crewQueue.shift());
   }
 
@@ -592,77 +581,42 @@ async function processSubtitle(subUrl, type, rawId, cfg, ctx) {
   const cardsToPlace = midPool.slice(0, remainingBudget);
 
   if (cardsToPlace.length > 0) {
-    if (posMode === "top_only") {
-      // Distribute evenly across the entire runtime at the TOP of the screen
-      const spanStart = Math.max(introEndSec + 8, 18);
-      const spanEnd = Math.max(spanStart + 30, lastCueEndSec - 12);
-      const step = (spanEnd - spanStart) / cardsToPlace.length;
+    const allGaps = buildSilentGaps();
+    let usableGaps = allGaps.filter((g) => g.duration >= 4.8 && isWellSpaced(g.gapStart + 0.4));
+    if (usableGaps.length < cardsToPlace.length) {
+      usableGaps = allGaps.filter((g) => g.duration >= 3.5 && isWellSpaced(g.gapStart + 0.4));
+    }
+    if (usableGaps.length < cardsToPlace.length) {
+      usableGaps = allGaps.filter((g) => g.duration >= 2.8 && isWellSpaced(g.gapStart + 0.4));
+    }
 
-      for (let i = 0; i < cardsToPlace.length; i++) {
-        const s = spanStart + i * step;
-        const e = Math.min(spanEnd, s + 6.2);
-        if (isWellSpaced(s) && isFree(occupiedTop, s, e, 0.35)) {
-          addInfoCard(s, e, cardsToPlace[i], true);
-          placedMidStarts.push(s);
-          midPlacedCount++;
-        }
-      }
-    } else if (posMode === "top_and_gaps") {
-      // Prefer placing at TOP during natural pauses first, then distribute remaining across runtime at TOP
-      let candidateSlots = rawGaps
-        .filter((g) => isWellSpaced(g.gapStart + 0.4))
-        .map((g) => ({ start: g.gapStart + 0.4, end: Math.min(g.gapStart + 6.6, lastCueEndSec - 8) }));
+    const chosenGaps = pickDistributedSlots(
+      usableGaps.map((g) => ({
+        start: g.gapStart + 0.4,
+        end: Math.min(g.gapEnd - 0.35, g.gapStart + 6.2),
+      })),
+      cardsToPlace.length
+    );
 
-      if (candidateSlots.length < cardsToPlace.length) {
-        // Fill additional evenly-spaced top slots while dialogue plays below
-        const spanStart = Math.max(introEndSec + 8, 18);
-        const spanEnd = Math.max(spanStart + 30, lastCueEndSec - 12);
-        const step = (spanEnd - spanStart) / (cardsToPlace.length + 1);
-        for (let k = 1; k <= cardsToPlace.length; k++) {
-          const s = spanStart + k * step;
-          candidateSlots.push({ start: s, end: Math.min(spanEnd, s + 6.2) });
-        }
-        candidateSlots.sort((a, b) => a.start - b.start);
-      }
-
-      const chosenSlots = pickDistributedSlots(candidateSlots, cardsToPlace.length);
-      for (let i = 0; i < chosenSlots.length; i++) {
-        const slot = chosenSlots[i];
-        const card = cardsToPlace[i];
-        if (isWellSpaced(slot.start) && isFree(occupiedTop, slot.start, slot.end, 0.35)) {
-          addInfoCard(slot.start, slot.end, card, true);
-          placedMidStarts.push(slot.start);
-          midPlacedCount++;
-        }
-      }
-    } else {
-      // gaps_only (bottom silent gaps only)
-      let usableGaps = rawGaps.filter((g) => g.duration >= 4.5 && isWellSpaced(g.gapStart + 0.4));
-      if (usableGaps.length < cardsToPlace.length) {
-        usableGaps = rawGaps.filter((g) => g.duration >= 2.85 && isWellSpaced(g.gapStart + 0.4));
-      }
-      const chosenGaps = pickDistributedSlots(
-        usableGaps.map((g) => ({ start: g.gapStart + 0.4, end: Math.min(g.gapEnd - 0.35, g.gapStart + 6.4) })),
-        cardsToPlace.length
-      );
-      for (let i = 0; i < chosenGaps.length; i++) {
-        const slot = chosenGaps[i];
-        if (isWellSpaced(slot.start) && isFree(occupiedBottom, slot.start, slot.end, 0.35)) {
-          addInfoCard(slot.start, slot.end, cardsToPlace[i], false);
-          placedMidStarts.push(slot.start);
-          midPlacedCount++;
-        }
+    for (let i = 0; i < chosenGaps.length; i++) {
+      const slot = chosenGaps[i];
+      if (isWellSpaced(slot.start) && canPlace(slot.start, slot.end, 0.35)) {
+        reserve(slot.start, slot.end, cardsToPlace[i]);
+        placedMidStarts.push(slot.start);
+        midPlacedCount++;
       }
     }
   }
 
   // 3. Outro Cards at the End of the Episode / Movie
+  const outroCards = [];
+  if (cfg.incSoundtrack && rawMeta.soundtrackCard) outroCards.push(rawMeta.soundtrackCard);
+  if (cfg.incRemaining && rawMeta.remainingCard) outroCards.push(rawMeta.remainingCard);
+
   let outroCursor = lastCueEndSec + 1.5;
   for (const card of outroCards) {
-    if (useTopOverlay) {
-      addInfoCard(outroCursor, outroCursor + 6.5, card, true);
-    } else if (isFree(occupiedBottom, outroCursor, outroCursor + 6.5, 0.35)) {
-      addInfoCard(outroCursor, outroCursor + 6.5, card, false);
+    if (canPlace(outroCursor, outroCursor + 6.5, 0.35)) {
+      reserve(outroCursor, outroCursor + 6.5, card);
     }
     outroCursor += 7.0;
   }
@@ -670,19 +624,15 @@ async function processSubtitle(subUrl, type, rawId, cfg, ctx) {
   // Sort strictly chronologically
   finalCues.sort((a, b) => a.startSec - b.startSec);
 
-  return formatWebVtt(finalCues);
+  return formatSrt(finalCues);
 }
 
-function formatWebVtt(cues) {
-  const body = cues
-    .map((c, i) => {
-      const start = secToVtt(c.startSec);
-      const end = secToVtt(c.endSec);
-      const suffix = c.settings ? ` ${c.settings}` : "";
-      return `${i + 1}\n${start} --> ${end}${suffix}\n${c.body}`;
-    })
-    .join("\n\n");
-  return `WEBVTT\n\n${body}\n`;
+function formatSrt(cues) {
+  return (
+    cues
+      .map((c, i) => `${i + 1}\n${secToSrt(c.startSec)} --> ${secToSrt(c.endSec)}\n${c.body}`)
+      .join("\n\n") + "\n"
+  );
 }
 
 function wrapCardText(text) {
@@ -749,12 +699,12 @@ function timeStrToSec(str) {
   return 0;
 }
 
-function secToVtt(sec) {
+function secToSrt(sec) {
   const hrs = String(Math.floor(sec / 3600)).padStart(2, "0");
   const mins = String(Math.floor((sec % 3600) / 60)).padStart(2, "0");
   const secs = String(Math.floor(sec % 60)).padStart(2, "0");
   const ms = String(Math.floor((sec % 1) * 1000)).padStart(3, "0");
-  return `${hrs}:${mins}:${secs}.${ms}`;
+  return `${hrs}:${mins}:${secs},${ms}`;
 }
 
 function formatReadableDate(isoStr) {
@@ -782,7 +732,6 @@ async function buildRawMetaBundle(type, rawId, cfg) {
   const season = Number(seasonStr);
   const episode = Number(epStr);
 
-  // 1. Parallel fetches: Cinemeta, TVMaze Show, Wikidata Core, Wikidata Cast+Roles, Wikidata Awards, OMDb
   const [cmData, tvShow, wdCore, wdCastList, wdOscars, omdbData] = await Promise.all([
     fetchJson(`https://v3-cinemeta.strem.io/meta/${type}/${imdbId}.json`),
     type === "series"
@@ -801,7 +750,6 @@ async function buildRawMetaBundle(type, rawId, cfg) {
   const currentTitleLower = titleName.toLowerCase().trim();
   const yearStr = String(meta?.year || (meta?.releaseInfo || "").slice(0, 4) || "");
 
-  // 2. Fetch Wikipedia Rich BTS Trivia + TVMaze Episodes + Episode Detail + Top 8 Actors in parallel
   const [wikiTriviaCards, tvEpisodes, epDetail, topActors] = await Promise.all([
     fetchWikipediaRichTrivia(wdCore.enwikiTitle, titleName, yearStr, type),
     type === "series" && tvShow?.id
@@ -813,7 +761,6 @@ async function buildRawMetaBundle(type, rawId, cfg) {
     buildTop8Actors(type, tvShow?.id, meta, wdCastList),
   ]);
 
-  // 3. Fetch Episode Guest Cast (if series episode) + Famous Works for Cast & Crew
   const directorName = wdCore.directors[0] || (Array.isArray(meta?.director) ? meta.director[0] : "");
   const writerName = wdCore.writers[0] || (Array.isArray(meta?.writer) ? meta.writer[0] : "");
   const composerName = wdCore.composers[0] || "";
@@ -885,7 +832,7 @@ async function buildRawMetaBundle(type, rawId, cfg) {
     infoCard = `🎬 ${meta.name} (${year}) ${rating} ${runtime}`.trim();
   }
 
-  // 1B. Episode-Specific Info Card (e.g. S1E6 "The Slutty Pumpkin" • Aired Oct 24, 2005)
+  // 1B. Episode-Specific Info Card
   let episodeInfoCard = "";
   if (type === "series" && epDetail?.name) {
     const epRating = epDetail.rating?.average ? `• ⭐ ${epDetail.rating.average}/10` : "";
@@ -941,13 +888,22 @@ async function buildRawMetaBundle(type, rawId, cfg) {
     }
   }
 
-  // 6. Top 8 Character First-Mention Cards + Episode Guest Star Cards + Actor Bio Cards
+  // 6. Single Unified Card per Cast Member (Role + Famous Works + Birth Year/Place)
   const characters = topActors.map((actor, idx) => {
     const works = getNotableWorks(actor.name, idx);
     const workSuffix = works.length > 0 ? ` (${works.join(", ")})` : "";
+    const birthYear = (actor.dob || "").slice(0, 4);
+    const bioSuffix =
+      actor.pob && birthYear
+        ? ` • ${actor.pob}, ${birthYear}`
+        : birthYear
+        ? ` • b. ${birthYear}`
+        : "";
+
     const card = actor.character
-      ? `👤 ${actor.character}, played by ${actor.name}${workSuffix}`
-      : `🎭 ${actor.name}${workSuffix}`;
+      ? `👤 ${actor.character}, played by ${actor.name}${workSuffix}${bioSuffix}`
+      : `🎭 ${actor.name}${workSuffix}${bioSuffix}`;
+
     return {
       actor: actor.name,
       character: actor.character,
@@ -956,31 +912,20 @@ async function buildRawMetaBundle(type, rawId, cfg) {
     };
   });
 
-  // Add episode-specific guest stars to character triggers!
+  // Episode Guest Stars (deduplicated against main cast)
   const guestCards = [];
   if (Array.isArray(epGuestCast) && epGuestCast.length > 0) {
-    const seenGuests = new Set(topActors.map((a) => a.name.toLowerCase()));
+    const seenGuests = new Set(topActors.map((a) => a.name.toLowerCase().trim()));
     for (const g of epGuestCast) {
       const gName = g?.person?.name;
       const gChar = g?.character?.name || "";
-      if (!gName || seenGuests.has(gName.toLowerCase())) continue;
-      seenGuests.add(gName.toLowerCase());
+      if (!gName || seenGuests.has(gName.toLowerCase().trim())) continue;
+      seenGuests.add(gName.toLowerCase().trim());
       const line = gChar
         ? `🌟 Episode Guest: ${gChar}, played by ${gName}`
         : `🌟 Episode Guest Star: ${gName}`;
       guestCards.push(line);
       if (guestCards.length >= 3) break;
-    }
-  }
-
-  const actorTriviaCards = [];
-  for (const actor of topActors.slice(0, 5)) {
-    const birthYear = (actor.dob || "").slice(0, 4);
-    if (actor.pob && birthYear) {
-      const rolePart = actor.character ? ` (${actor.character})` : "";
-      actorTriviaCards.push(
-        `🌟 ${actor.name}${rolePart} was born in ${actor.pob} in ${birthYear}`
-      );
     }
   }
 
@@ -1153,7 +1098,6 @@ async function buildRawMetaBundle(type, rawId, cfg) {
     recapCard,
     characters,
     guestCards,
-    actorTriviaCards,
     crewCards,
     financeCard,
     detailsFactCard,
@@ -1191,7 +1135,7 @@ function extractCharacterTokens(characterName) {
 async function buildTop8Actors(type, tvMazeShowId, meta, wdCastList) {
   const wdMap = new Map();
   for (const item of wdCastList || []) {
-    wdMap.set(item.name.toLowerCase(), item);
+    wdMap.set(item.name.toLowerCase().trim(), item);
   }
 
   let actors = [];
@@ -1202,9 +1146,10 @@ async function buildTop8Actors(type, tvMazeShowId, meta, wdCastList) {
       const seen = new Set();
       for (const entry of castData) {
         const name = entry?.person?.name;
-        if (!name || seen.has(name)) continue;
-        seen.add(name);
-        const wd = wdMap.get(name.toLowerCase());
+        const key = (name || "").toLowerCase().trim();
+        if (!key || seen.has(key)) continue;
+        seen.add(key);
+        const wd = wdMap.get(key);
         actors.push({
           name,
           tvmazePersonId: entry.person.id,
@@ -1221,9 +1166,10 @@ async function buildTop8Actors(type, tvMazeShowId, meta, wdCastList) {
     const seen = new Set();
     const cmCast = Array.isArray(meta?.cast) ? meta.cast : [];
     for (const name of cmCast) {
-      if (!name || seen.has(name)) continue;
-      seen.add(name);
-      const wd = wdMap.get(name.toLowerCase());
+      const key = (name || "").toLowerCase().trim();
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      const wd = wdMap.get(key);
       actors.push({
         name,
         tvmazePersonId: null,
@@ -1236,8 +1182,9 @@ async function buildTop8Actors(type, tvMazeShowId, meta, wdCastList) {
 
     for (const wd of wdCastList || []) {
       if (actors.length >= 8) break;
-      if (seen.has(wd.name)) continue;
-      seen.add(wd.name);
+      const key = (wd.name || "").toLowerCase().trim();
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
       actors.push({
         name: wd.name,
         tvmazePersonId: null,
@@ -1321,7 +1268,7 @@ async function fetchWikidataTitleCore(imdbId) {
       {
         headers: {
           Accept: "application/sparql-results+json",
-          "User-Agent": "DetailSubsWorker/2.2 (Stremio Addon)",
+          "User-Agent": "DetailSubsWorker/2.3 (Stremio Addon)",
         },
         signal: AbortSignal.timeout(4000),
       }
@@ -1380,7 +1327,7 @@ async function fetchWikidataCastAndRoles(imdbId) {
       {
         headers: {
           Accept: "application/sparql-results+json",
-          "User-Agent": "DetailSubsWorker/2.2 (Stremio Addon)",
+          "User-Agent": "DetailSubsWorker/2.3 (Stremio Addon)",
         },
         signal: AbortSignal.timeout(3500),
       }
@@ -1415,7 +1362,7 @@ async function fetchWikidataAwards(imdbId) {
       {
         headers: {
           Accept: "application/sparql-results+json",
-          "User-Agent": "DetailSubsWorker/2.2 (Stremio Addon)",
+          "User-Agent": "DetailSubsWorker/2.3 (Stremio Addon)",
         },
         signal: AbortSignal.timeout(3000),
       }
@@ -1475,7 +1422,7 @@ async function fetchPeopleFamousWorksBatch(names) {
       {
         headers: {
           Accept: "application/sparql-results+json",
-          "User-Agent": "DetailSubsWorker/2.2 (Stremio Addon)",
+          "User-Agent": "DetailSubsWorker/2.3 (Stremio Addon)",
         },
         signal: AbortSignal.timeout(4000),
       }
@@ -1593,7 +1540,7 @@ async function fetchWikipediaRichTrivia(knownTitle, fallbackTitle, yearStr, type
 async function fetchJson(url) {
   try {
     const res = await fetch(url, {
-      headers: { "User-Agent": "DetailSubsWorker/2.2 (Stremio Addon)" },
+      headers: { "User-Agent": "DetailSubsWorker/2.3 (Stremio Addon)" },
       signal: AbortSignal.timeout(4500),
     });
     if (!res.ok) return null;
@@ -1743,7 +1690,7 @@ function getConfigHtml(origin) {
     <img src="${ADDON_LOGO_URL}" alt="DetailSubs Logo" onerror="this.style.display='none'" />
     <div>
       <h1>Detail<span>Subs</span></h1>
-      <div class="sub">Top-Screen Trivia Overlay • Cast & Crew • Wikipedia BTS</div>
+      <div class="sub">Zero-Collision Silent Gap Trivia • Unique Cast & Crew</div>
     </div>
   </div>
   <div class="slider-bar"></div>
@@ -1754,21 +1701,13 @@ function getConfigHtml(origin) {
     </label>
     <label class="field">Trivia & BTS Mode
       <select id="density">
-        <option value="rich" selected>Rich (More Facts & Trivia)</option>
-        <option value="balanced">Balanced</option>
+        <option value="rich">Rich (More Facts & Trivia)</option>
+        <option value="balanced" selected>Balanced (Recommended)</option>
         <option value="light">Light</option>
         <option value="off">Off (Clean Subtitles Only)</option>
       </select>
     </label>
   </div>
-
-  <label class="field">Trivia & Info Card Screen Position
-    <select id="position">
-      <option value="top_and_gaps" selected>Top of Screen (Plays while bottom subs run)</option>
-      <option value="top_only">Top of Screen Only (Evenly spaced)</option>
-      <option value="gaps_only">Bottom Silent Gaps Only (For older TV apps)</option>
-    </select>
-  </label>
 
   <div class="row">
     <label class="field">Wyzie Key (Optional)
@@ -1817,8 +1756,8 @@ function getConfigHtml(origin) {
   </div>
 
   <div class="preview">
-    ⬆️ Top: 👤 Barney Stinson, played by Neil Patrick Harris<br/>
-    ⬇️ Bottom: She could be engaged or married,
+    👤 Ted Mosby, played by Josh Radnor (Not Another Teen Movie, Hunters) • b. 1974<br/>
+    (Shown once per actor, strictly inside silent pauses)
   </div>
 
   <div class="section">Opening & Ending Cards</div>
@@ -1829,10 +1768,10 @@ function getConfigHtml(origin) {
   <label class="chk"><input type="checkbox" id="incSoundtrack" checked /> End-Credits Soundtrack, Theme & Score</label>
   <label class="chk"><input type="checkbox" id="incRemaining" checked /> Remaining Seasons & Episodes (at episode end)</label>
 
-  <div class="section bts">Facts, Trivia & Behind-the-Scenes (Optional)</div>
-  <label class="chk"><input type="checkbox" id="incCharMention" checked /> Top 8 Cast & First-Mention Character Trivia (with famous projects)</label>
+  <div class="section bts">Facts, Trivia & Behind-the-Scenes (Zero Overlap)</div>
+  <label class="chk"><input type="checkbox" id="incCharMention" checked /> Unique Cast & First-Mention Character Cards (with famous projects)</label>
   <label class="chk"><input type="checkbox" id="incCrew" checked /> Director, Writer, Composer & Cinematographer Credits</label>
-  <label class="chk"><input type="checkbox" id="incFacts" checked /> Episode Guest Stars, Budget/ROI, Locations & Cast Bios</label>
+  <label class="chk"><input type="checkbox" id="incFacts" checked /> Episode Guest Stars, Budget/ROI, Locations & Source Book</label>
   <label class="chk"><input type="checkbox" id="incAwards" checked /> Oscar Wins / Nominations & Critic Scores</label>
   <label class="chk"><input type="checkbox" id="incWikiTrivia" checked /> Wikipedia Behind-the-Scenes Trivia (Production, Casting, Filming)</label>
   <label class="chk"><input type="checkbox" id="incSongs" checked /> Highlight Music Cues (🎵 at timestamp)</label>
@@ -1852,7 +1791,6 @@ function getConfigHtml(origin) {
     var cfg = {
       name: document.getElementById("name").value.trim() || "DetailSubs",
       density: document.getElementById("density").value,
-      position: document.getElementById("position").value,
       wyzieKey: document.getElementById("wyzieKey").value.trim(),
       subdlKey: document.getElementById("subdlKey").value.trim(),
       omdbKey: document.getElementById("omdbKey").value.trim(),
